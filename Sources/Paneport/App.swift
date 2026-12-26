@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-@main @MainActor final class Paneport: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+@main @MainActor final class Paneport: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, NSMenuItemValidation {
     static let shared = Paneport()
     static func main() {
         let app = NSApplication.shared
@@ -13,6 +13,7 @@ import SwiftUI
     let model = Workspace()
     private var statusItem: NSStatusItem!
     private var panel: NSWindow!
+    private var pickerFrame: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE,SIG_IGN)
@@ -29,6 +30,9 @@ import SwiftUI
 
         let bar = NSMenu()
         let appMenu = NSMenu()
+        let preferences=appMenu.addItem(withTitle:"设置…", action:#selector(openSettings),keyEquivalent:",")
+        preferences.target=self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"退出 Paneport",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         bar.addItem(withTitle:"Paneport",action:nil,keyEquivalent:"").submenu = appMenu
         let edit = NSMenu(title:"编辑")
@@ -47,6 +51,8 @@ import SwiftUI
         panel = NSWindow(contentRect:NSRect(x:0,y:0,width:820,height:535),
             styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         panel.title="Paneport"
+        panel.acceptsMouseMovedEvents=true
+        panel.collectionBehavior.insert(.fullScreenPrimary)
         panel.titlebarAppearsTransparent=true
         panel.isReleasedWhenClosed=false
         panel.delegate=self
@@ -64,6 +70,7 @@ import SwiftUI
         }
         model.changed = { [weak self] in
             guard let self else { return }
+            self.updatePanelSize()
             self.statusItem.button?.toolTip = self.model.connected ? "Paneport · 已连接" : "Paneport"
         }
         let center=DeviceCenter.shared
@@ -81,6 +88,43 @@ import SwiftUI
         // Launch Services can activate before the panel is created. Start once
         // the window is ready even if no further activation event arrives.
         DispatchQueue.main.async { center.discover() }
+    }
+
+    private func updatePanelSize() {
+        guard !panel.styleMask.contains(.fullScreen) else { return }
+        if model.desktop != nil, pickerFrame == nil, let screen = panel.screen ?? NSScreen.main {
+            pickerFrame = panel.frame
+            let area = screen.visibleFrame.insetBy(dx: 12, dy: 12)
+            let titleHeight = panel.frame.height - panel.contentLayoutRect.height
+            let scale = min(1, area.width / 1920, (area.height - titleHeight - 44) / 1080)
+            let size = NSSize(width: floor(1920 * scale), height: floor(1080 * scale) + 44 + titleHeight)
+            panel.setFrame(NSRect(x: round(area.midX - size.width / 2), y: round(area.midY - size.height / 2),
+                                  width: size.width, height: size.height), display: true)
+        } else if model.desktop == nil, let old = pickerFrame {
+            pickerFrame = nil
+            panel.setFrame(panel.constrainFrameRect(old, to: panel.screen), display: true)
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) { updatePanelSize() }
+    func windowDidResignKey(_ notification: Notification) { model.desktop?.releaseInput() }
+
+    private var settingsAvailable: Bool {
+        [.setup, .picker, .desktop].contains(model.stage) && !model.editing && !model.settings &&
+            DeviceCenter.shared.pairing == nil && !DeviceCenter.shared.busy
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(openSettings) { return settingsAvailable }
+        if item.action == #selector(chooseWindows) { return !model.settings && !model.editing }
+        return true
+    }
+
+    @objc private func openSettings() {
+        guard settingsAvailable else { return }
+        model.desktop?.releaseInput()
+        show()
+        model.settings = true
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -108,7 +152,8 @@ import SwiftUI
     }
 
     @objc func chooseWindows() {
-        if !model.active.isEmpty { model.refresh() }
+        if model.canSwitchToWindows { model.showWindows() }
+        else if !model.active.isEmpty { model.refresh() }
         else { show() }
     }
 
@@ -137,12 +182,20 @@ import SwiftUI
             close.representedObject=item.id
             close.indentationLevel=1
         }
-        if !model.active.isEmpty {
+        if !model.active.isEmpty || model.stage == .desktop {
             menu.addItem(.separator())
             _=add("切换远端输入法",#selector(switchInput))
         }
-        let choose=add(model.active.isEmpty ? "显示 Paneport" : "停止当前透传并重新选择…",#selector(chooseWindows),"o")
+        if model.stage == .streaming || (model.stage == .picker && model.connected) {
+            _=add("切换到内嵌桌面",#selector(showDesktop))
+        } else if model.canSwitchToWindows {
+            _=add("显示远端桌面",#selector(show))
+        }
+        let choose=add(model.canSwitchToWindows ? "应用与窗口…" : (model.active.isEmpty ? "显示 Paneport" : "停止当前透传并重新选择…"),#selector(chooseWindows),"o")
         choose.keyEquivalentModifierMask=[.shift,.command]
+        if settingsAvailable {
+            _=add("设置…",#selector(openSettings),",")
+        }
         if model.connected { _=add("断开连接",#selector(disconnect)) }
         menu.addItem(.separator())
         _=add("退出 Paneport",#selector(quit),"q")
@@ -153,6 +206,7 @@ import SwiftUI
     @objc private func closeMirror(_ sender:NSMenuItem) {
         if let id=sender.representedObject as? String { model.close(id) }
     }
+    @objc private func showDesktop() { model.showDesktop() }
     @objc private func switchInput() { model.switchInput() }
     @objc private func disconnect() { model.disconnect();show() }
     @objc private func stopSharing() { DeviceCenter.shared.setSharing(false) }

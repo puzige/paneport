@@ -1,7 +1,24 @@
 import AppKit
 
 @main struct Basic {
-    static func main() throws {
+    @MainActor static func main() throws {
+        let screen = ScreenSharing.destination("  Studio.LOCAL ")
+        precondition(screen?.absoluteString == "vnc://studio.local")
+        precondition(screen?.user == nil && screen?.password == nil && screen?.query == nil)
+        precondition(ScreenSharing.destination("203.0.113.22")?.absoluteString == "vnc://203.0.113.22")
+        for bad in ["", "apple.local:22", "account@host", "vnc://host", "foo..bar", "host#query",
+                    "host/other", "host?user=a", "user%40host", "host\nname", "444.0.0.1", "1.2.3", "127.1", "012.123.1.1"] {
+            precondition(ScreenSharing.destination(bad) == nil)
+        }
+        // Query Launch Services without opening any application or network connection.
+        if let handler = ScreenSharing.systemClient(), let screen {
+            precondition(Bundle(url: handler)?.bundleIdentifier == "com.apple.ScreenSharing")
+            let apps = NSWorkspace.shared.urlsForApplications(toOpen: screen)
+            precondition(apps.contains { $0.resolvingSymlinksInPath().path == handler.path })
+            print("macOS Screen Sharing registered for validated VNC destinations")
+        } else {
+            print("Apple Screen Sharing app unavailable on this test machine, handler check skipped")
+        }
         let endpoint = Endpoint(host:"  Studio.Local  ", user:"designer")
         precondition(endpoint.valid && endpoint.host == "studio.local" && endpoint.displayName == "studio")
         precondition(endpoint.sshArguments.suffix(4) == ["-l", "designer", "--", "studio.local"])

@@ -39,6 +39,7 @@ struct RemoteWindow: Decodable {
 }
 
 struct ChromeReply: Decodable {
+    var done: Bool? = nil
     let states: [RemoteWindow]?
     let items: [Item]?
     let error: String?

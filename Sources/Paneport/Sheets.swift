@@ -56,17 +56,19 @@ struct SignIn: View {
             HStack(spacing:13) {
                 Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:51,height:51)
                 VStack(alignment:.leading,spacing:5) {
-                    Text("登录远端 Mac").font(.title3.weight(.semibold))
+                    Text(model.desktopLogin ? "登录远端桌面" : "登录远端 Mac").font(.title3.weight(.semibold))
                     Text(model.device?.id ?? "").lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
             }
             SecureField("远端登录密码",text:$secret)
                 .textFieldStyle(.roundedBorder).controlSize(.large).focused($focus)
-            Text("连接时会临时调整所选窗口的位置和大小。请先断开其他高性能屏幕共享。")
+            Text(model.desktopLogin
+                 ? "请先断开其他高性能共享。登录后，远端 Mac 的实体显示器可能变黑。"
+                 : "连接时会临时调整所选窗口的位置和大小。请先断开其他高性能屏幕共享。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Spacer()
-                Button("取消") { secret=""; model.stage = .picker }.keyboardShortcut(.cancelAction)
+                Button("取消") { secret=""; model.cancelLogin() }.keyboardShortcut(.cancelAction)
                 Button("连接并打开") {
                     let value=secret
                     secret=""
@@ -82,41 +84,60 @@ struct SignIn: View {
 struct Preferences: View {
     @ObservedObject var model: Workspace
     @State private var removing: Endpoint?
+    @State private var advanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
             HStack {
-                Text("高级设置").font(.title2.weight(.semibold))
+                Text("设置").font(.title2.weight(.semibold))
                 Spacer()
                 Button("完成") { model.settings = false }.keyboardShortcut(.cancelAction)
             }
-            HStack {
-                Label("SSH 连接", systemImage: "terminal").font(.headline)
-                Spacer()
-                Link("配置指南", destination: URL(string: "https://github.com/puzige/paneport#readme")!)
-                    .font(.callout)
+            VStack(alignment: .leading, spacing: 9) {
+                Label("屏幕共享", systemImage: "display").font(.headline)
+                Picker("屏幕共享方式", selection: $model.screenClient) {
+                    Text("内嵌桌面").tag(Workspace.ScreenClient.embedded)
+                    Text("苹果自带屏幕共享").tag(Workspace.ScreenClient.apple)
+                }.pickerStyle(.segmented).labelsHidden()
+                Text(model.screenClient == .embedded
+                     ? "已配对的 Mac 可在桌面和应用窗口之间切换，无需重新登录。"
+                     : "下次从设备页共享屏幕时，由苹果客户端登录和断开。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if !model.devices.isEmpty {
-                ScrollView {
-                    VStack(spacing: 6) {
-                        ForEach(model.devices) { device in
-                            HStack(spacing: 12) {
-                                Text(device.id).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                Button("浏览") {
-                                    model.settings = false
-                                    model.browse(device)
-                                }
-                                Button("移除…") { removing = device }
-                            }
-                            .padding(.horizontal, 12).frame(height: 40)
-                            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }.frame(height: min(86, CGFloat(model.devices.count) * 46 - 6))
+            if model.stage != .desktop {
                 Divider()
+                DisclosureGroup("高级连接设置", isExpanded: $advanced) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Label("SSH 连接", systemImage: "terminal").font(.headline)
+                            Spacer()
+                            Link("配置指南", destination: URL(string: "https://github.com/puzige/paneport#readme")!)
+                                .font(.callout)
+                        }
+                        if !model.devices.isEmpty {
+                            ScrollView {
+                                VStack(spacing: 6) {
+                                    ForEach(model.devices) { device in
+                                        HStack(spacing: 12) {
+                                            Text(device.id).lineLimit(1).truncationMode(.middle)
+                                            Spacer()
+                                            Button("浏览") {
+                                                model.settings = false
+                                                model.browse(device)
+                                            }
+                                            Button("移除…") { removing = device }
+                                        }
+                                        .padding(.horizontal, 12).frame(height: 40)
+                                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                                    }
+                                }
+                            }.frame(height: min(86, CGFloat(model.devices.count) * 46 - 6))
+                            Divider()
+                        }
+                        Setup(model: model, editing: false)
+                    }.padding(.top, 14)
+                }
             }
-            Setup(model: model, editing: false)
         }
         .padding(24).frame(width: 472)
         .alert("从本机移除这个 SSH 地址？",

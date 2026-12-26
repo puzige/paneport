@@ -2,8 +2,9 @@ import Cocoa
 import MetalKit
 import rootshellVNC
 
-/// One high-performance input session, with a separate video feed per mirror.
+/// One high-performance session. Present its desktop or use its input with window feeds.
 @MainActor final class Session: NSObject, NSWindowDelegate {
+    var onDesktop: ((DesktopView) -> Void)?
     var onStatus: ((String) -> Void)?
     var onList: (([Item]) -> Void)?
     var onMirrors: (([Item]) -> Void)?
@@ -16,6 +17,10 @@ import rootshellVNC
         let board: Board
     }
 
+    private enum Output { case windows, desktop, openingWindows }
+    private var output: Output = .windows
+    private var desktopView: DesktopView?
+    private var receivedFrame = false
     private var endpoint: Endpoint?
     private var engine: VNCSession?
     private var connectionTask: Task<Void, Never>?
@@ -34,12 +39,13 @@ import rootshellVNC
     private var resizing: String?
     private var dropping: String?
 
-    func connect(_ destination: Endpoint, password: String) {
+    func connect(_ destination: Endpoint, password: String, desktop: Bool = false) {
         disconnect()
         guard destination.valid, !password.isEmpty else {
             onError?("请输入主机、用户名和密码。")
             return
         }
+        output = desktop ? .desktop : .windows
         endpoint = destination
         var config = VNCConfiguration(enableHighPerformanceMode: true, displaySizingMode: .matchClient,
                                       enableRemoteAudio: false, remoteSystem: .mac,
@@ -71,6 +77,10 @@ import rootshellVNC
         timer = nil
         connectionTask?.cancel()
         connectionTask = nil
+        desktopView?.stop()
+        desktopView = nil
+        output = .windows
+        receivedFrame = false
         resetMirrors()
         channel?.stop()
         channel = nil
@@ -105,10 +115,69 @@ import rootshellVNC
         if !old.isEmpty { onMirrors?([]) }
     }
 
+    func showDesktop() {
+        guard receivedFrame, output == .windows, engine != nil else { return }
+        output = .desktop
+        refreshRequested = false
+        pendingNotice = nil
+        resetMirrors()
+        items.removeAll()
+        onStatus?("正在恢复远端窗口布局…")
+        tick()
+    }
+
+    func showWindows() {
+        guard desktopView != nil, output == .desktop else { return }
+        desktopView?.stop()
+        desktopView = nil
+        output = .openingWindows
+        tick()
+    }
+
+    private func windowChannelFailed(_ message: String) {
+        // A failed attempt to list windows must not cost the user a second login.
+        guard output == .openingWindows else { end(message); return }
+        channel?.stop()
+        channel = nil
+        output = .desktop
+        refreshRequested = false
+        pendingNotice = message
+        tick()
+    }
+
+    private func presentDesktop(_ session: VNCSession) {
+        guard desktopView == nil else { return }
+        if let ch = channel {
+            // Wait for the previous command, then require remote acknowledgement
+            // before showing the desktop. EOF alone restores geometry asynchronously.
+            guard !ch.busy else { return }
+            ch.send(["op": "release"]) { [weak self, weak ch] reply in
+                guard let self, let ch, self.channel === ch, self.output == .desktop else { return }
+                guard reply.done == true, reply.error == nil else {
+                    self.end("无法确认远端窗口已释放，请重新连接。")
+                    return
+                }
+                ch.stop()
+                self.channel = nil
+            }
+            return
+        }
+        guard let view = DesktopView(session: session) else {
+            end("无法显示远端桌面，请重新连接。")
+            return
+        }
+        desktopView = view
+        onDesktop?(view)
+        if let message = pendingNotice {
+            pendingNotice = nil
+            onNotice?(message)
+        }
+    }
+
     // Refresh doubles as "choose other windows". The remote list command
     // releases any current placement before reading the available windows.
     func refresh() {
-        guard let ch = channel else { return }
+        guard output != .desktop, let ch = channel else { return }
         refreshRequested = true
         resetMirrors()
         items.removeAll()
@@ -116,11 +185,12 @@ import rootshellVNC
         refreshRequested = false
         onStatus?("正在获取 Chrome 窗口…")
         ch.send(["op": "list"]) { [weak self] reply in
-            guard let self, !self.refreshRequested else { return }
+            guard let self, self.output != .desktop, !self.refreshRequested else { return }
             guard let items = reply.items, reply.error == nil else {
-                self.end("无法读取 Chrome 窗口，请检查远端的自动化权限。")
+                self.windowChannelFailed("无法读取 Chrome 窗口，请检查远端的自动化权限。")
                 return
             }
+            self.output = .windows
             self.items = items
             let notice = self.pendingNotice
             self.pendingNotice = nil
@@ -130,7 +200,7 @@ import rootshellVNC
     }
 
     func open(ids: [String]) {
-        guard let ch = channel, !ch.busy, mirrors.isEmpty, !refreshRequested else {
+        guard output == .windows, let ch = channel, !ch.busy, mirrors.isEmpty, !refreshRequested else {
             onNotice?("请先返回窗口列表再选择。")
             return
         }
@@ -151,7 +221,7 @@ import rootshellVNC
         onStatus?("正在打开所选窗口…")
         ch.send(["op": "select", "ids": ids, "width": Int(area.width), "height": Int(area.height)]) {
             [weak self] reply in
-            guard let self, !self.refreshRequested, let session = self.engine, let endpoint = self.endpoint else { return }
+            guard let self, self.output == .windows, !self.refreshRequested, let session = self.engine, let endpoint = self.endpoint else { return }
             guard let states = reply.states, states.map({ $0.id }) == ids,
                   Set(states.map({ $0.number })).count == ids.count,
                   states.allSatisfy({ $0.number > 0 && $0.pid > 0 && $0.box.valid }) else {
@@ -205,6 +275,7 @@ import rootshellVNC
     }
 
     func switchInput() {
+        if let desktopView { desktopView.switchRemoteInputSource(nil); return }
         guard let target = mirrors.first(where: { $0.board.canSend }) else {
             onNotice?("请先激活一个远端窗口。")
             return
@@ -213,6 +284,7 @@ import rootshellVNC
     }
 
     func mappingFailed(_ message: String) {
+        guard output == .windows else { return }
         pendingNotice = message
         refresh()
     }
@@ -240,23 +312,33 @@ import rootshellVNC
         guard session.connectionState.isConnected, session.isHighPerformanceMode,
               let frame = session.videoBandRenderer.latestComposedFrame,
               CVPixelBufferGetWidth(frame) == 3840, CVPixelBufferGetHeight(frame) == 2160 else {
-            if channel != nil { end("高性能连接中断或显示尺寸改变，请重新连接。") }
+            if receivedFrame { end("高性能连接中断或显示尺寸改变，请重新连接。") }
+            return
+        }
+        receivedFrame = true
+        deadline = .distantFuture
+        if let ch = channel, ch.busy {
+            if Date().timeIntervalSince(ch.sent) > 8 {
+                windowChannelFailed("窗口操作超时，请检查远端 Chrome 的自动化权限及网络连接。")
+            }
+            return
+        }
+        if output == .desktop {
+            presentDesktop(session)
             return
         }
         guard let ch = channel else {
-            deadline = .distantFuture
             let ch = Chrome(endpoint: endpoint)
             channel = ch
-            ch.onEnd = { [weak self] in self?.end("窗口连接已中断，请确认对方仍在共享后重试。") }
+            ch.onEnd = { [weak self, weak ch] in
+                guard let self, let ch, self.channel === ch else { return }
+                self.windowChannelFailed("窗口连接已中断，请确认对方仍在共享后重试。")
+            }
             do { try ch.start(); refresh() }
-            catch { end("无法启动窗口连接，请重新选择设备。") }
+            catch { windowChannelFailed("无法启动窗口连接，请重新选择设备。") }
             return
         }
         for mirror in mirrors { mirror.board.startIfNeeded() }
-        if ch.busy {
-            if Date().timeIntervalSince(ch.sent) > 8 { end("窗口操作超时，请检查远端 Chrome 的自动化权限及网络连接。") }
-            return
-        }
         if refreshRequested { refresh(); return }
         guard !mirrors.isEmpty else { return }
 

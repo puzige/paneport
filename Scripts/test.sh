@@ -2,8 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
-swiftc -parse-as-library Sources/Paneport/{Endpoint,Catalog,RemoteKeys}.swift Tests/Basic.swift -o .build/basic-tests
+swiftc -parse-as-library Sources/Paneport/{Endpoint,Catalog,RemoteKeys,ScreenSharing}.swift Tests/Basic.swift -o .build/basic-tests
 .build/basic-tests
+swiftc -parse-as-library -D DESKTOP_GEOMETRY_TESTS Sources/Paneport/DesktopView.swift Tests/DesktopGeometry.swift -o .build/desktop-tests
+.build/desktop-tests
+bash Tests/SessionModes.sh
 node --check Resources/Chrome.js
 node Tests/Controller.js
 swiftc -parse-as-library Sources/Paneport/PeerIdentity.swift Tests/Identity.swift -o .build/identity-tests

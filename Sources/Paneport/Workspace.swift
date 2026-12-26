@@ -3,7 +3,18 @@ import SwiftUI
 import Network
 
 @MainActor final class Workspace: ObservableObject {
-    enum Stage { case setup, browsing, picker, authenticating, connecting, streaming }
+    enum Stage { case setup, browsing, picker, authenticating, connecting, streaming, desktop }
+    enum ScreenClient: String { case embedded, apple }
+    @Published var screenClient = ScreenClient(rawValue: UserDefaults.standard.string(forKey: "screenClient") ?? "") ?? .embedded {
+        didSet { UserDefaults.standard.set(screenClient.rawValue, forKey: "screenClient") }
+    }
+    @Published private(set) var desktop: DesktopView?
+    @Published private(set) var desktopLogin = false
+    // A typed screen address is not an SSH profile and must never trigger SSH.
+    private var screenOnly = false
+    private var loginOrigin: Stage = .setup
+    var canSwitchToWindows: Bool { !screenOnly && stage == .desktop && connected }
+
     @Published var stage: Stage = .setup
     @Published var devices: [Endpoint] = []
     @Published var device: Endpoint?
@@ -47,6 +58,18 @@ import Network
             self.notice = text
             if self.stage == .connecting { self.stage = .picker; self.showPanel() }
         }
+        session.onDesktop = { [weak self] view in
+            guard let self else { return }
+            self.connected = true
+            self.desktop = view
+            self.desktopLogin = false
+            self.active = []
+            self.items = []
+            self.stage = .desktop
+            self.status = ""
+            self.changed()
+            self.showPanel()
+        }
         session.onList = { [weak self] catalog in self?.receivedList(catalog) }
         session.onMirrors = { [weak self] visible in
             guard let self else { return }
@@ -60,7 +83,12 @@ import Network
         }
         session.onError = { [weak self] message in
             guard let self else { return }
+            self.lookup?.cancel()
+            self.lookup = nil
             self.connected = false
+            if self.desktop != nil { self.settings = false }
+            self.desktop = nil
+            self.desktopLogin = false
             self.active = []
             self.wantsOpen = false
             self.pendingApplication = nil
@@ -127,6 +155,10 @@ import Network
         browser?.stop()
         browser = nil
         session.disconnect()
+        if desktop != nil { settings = false }
+        desktop = nil
+        screenOnly = false
+        desktopLogin = false
         clearPreviews()
         items = []
         active = []
@@ -138,6 +170,123 @@ import Network
         notice = ""
         status = ""
         changed()
+    }
+
+    enum ScreenTarget {
+        case paired(KnownMac)
+        case address(String, user: String)
+    }
+
+    func shareScreen(_ target: ScreenTarget) {
+        guard stage == .setup, !connected, active.isEmpty, !DeviceCenter.shared.busy,
+              DeviceCenter.shared.pairing == nil else { return }
+        disconnect()
+        DeviceCenter.shared.message = ""
+        device = nil
+        let client = screenClient
+        stage = .browsing
+        status = "正在准备屏幕共享…"
+        lookup = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let host: String
+                switch target {
+                case .address(let address, let user):
+                    if client == .embedded {
+                        let target = Endpoint(host: address, user: user)
+                        guard ScreenSharing.destination(address) != nil, target.valid else {
+                            throw PeerFailure.malformed
+                        }
+                        self?.screenOnly = true
+                        self?.beginDesktopLogin(target)
+                        return
+                    }
+                    host = address
+                case .paired(let mac):
+                    self?.status = "正在验证设备身份…"
+                    if client == .embedded {
+                        let endpoint = try await DeviceCenter.shared.screenEndpoint(mac)
+                        guard !Task.isCancelled else { return }
+                        self?.beginDesktopLogin(endpoint)
+                        return
+                    }
+                    host = try await DeviceCenter.shared.screenAddress(mac)
+                }
+                guard !Task.isCancelled else { return }
+                self?.status = "正在打开苹果屏幕共享…"
+                try await ScreenSharing.open(host)
+                guard !Task.isCancelled else { return }
+                self?.lookup = nil
+                self?.stage = .setup
+                self?.status = ""
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.lookup = nil
+                self?.browseFailed((error as? PeerFailure)?.localizedDescription ??
+                    "无法打开苹果“屏幕共享”。请检查地址或切换到内嵌桌面。")
+            }
+        }
+    }
+
+    private func beginDesktopLogin(_ target: Endpoint) {
+        lookup = nil
+        device = target
+        status = ""
+        desktopLogin = true
+        loginOrigin = stage == .picker ? .picker : .setup
+        stage = .authenticating
+    }
+
+    func cancelLogin() {
+        guard stage == .authenticating else { return }
+        desktopLogin = false
+        if loginOrigin == .picker { stage = .picker }
+        else { disconnect() }
+    }
+
+    // This in-session action always reuses the current engine. The saved
+    // client preference only applies to a new desktop connection.
+    func showDesktop() {
+        guard let device, stage == .picker || stage == .streaming else { return }
+        notice = ""
+        if !connected { beginDesktopLogin(device); return }
+        clearPreviews()
+        selection.clear()
+        wantsOpen = false
+        pendingApplication = nil
+        items = []
+        stage = .connecting
+        status = "正在切换到桌面…"
+        showPanel()
+        session.showDesktop()
+    }
+
+    func showWindows() {
+        guard canSwitchToWindows, let device else { return }
+        desktop?.releaseInput()
+        notice = ""
+        stage = .browsing
+        status = "正在获取窗口…"
+        lookup = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            if let id = device.peerID {
+                do {
+                    guard let mac = DeviceCenter.shared.devices.first(where: { $0.id == id }),
+                          try await DeviceCenter.shared.resolve(mac) == device else { throw PeerFailure.trust }
+                } catch {
+                    guard let self, !Task.isCancelled, self.desktop != nil else { return }
+                    self.lookup = nil
+                    self.notice = (error as? PeerFailure ?? .transport).localizedDescription
+                    self.stage = .desktop
+                    self.changed()
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.connected, self.desktop != nil else { return }
+            self.lookup = nil
+            self.desktop = nil
+            self.session.showWindows()
+        }
     }
 
     func browsePaired(_ mac:KnownMac) {
@@ -293,6 +442,8 @@ import Network
             status = "正在打开窗口…"
             session.open(ids:chosen)
         } else {
+            desktopLogin = false
+            loginOrigin = .picker
             stage = .authenticating
         }
     }
@@ -301,8 +452,9 @@ import Network
         guard let device, !secret.isEmpty, stage == .authenticating else { return }
         stage = .connecting
         status = "正在建立高性能连接…"
-        wantsOpen = true
-        pendingApplication = mode == .application ? Set(chosen) : nil
+        let isDesktop = desktopLogin
+        wantsOpen = !isDesktop
+        pendingApplication = !isDesktop && mode == .application ? Set(chosen) : nil
         clearPreviews()
         if let id=device.peerID {
             guard let mac=DeviceCenter.shared.devices.first(where: { $0.id == id }) else {
@@ -311,14 +463,14 @@ import Network
             status="正在确认远端地址…"
             lookup=Task { [weak self] in
                 do {
-                    let target=try await DeviceCenter.shared.resolve(mac)
+                    let target = isDesktop ? try await DeviceCenter.shared.screenEndpoint(mac) : try await DeviceCenter.shared.resolve(mac)
                     guard let self,!Task.isCancelled else { return }
                     self.lookup=nil
                     guard target==device else {
-                        self.browseFailed("对方的地址或账户已更改，请重新浏览窗口。")
+                        self.browseFailed("对方的地址或账户已更改，请重新选择设备。")
                         return
                     }
-                    self.session.connect(target,password:secret)
+                    self.session.connect(target,password:secret, desktop:isDesktop)
                 } catch {
                     guard let self,!Task.isCancelled else { return }
                     self.lookup=nil
@@ -326,12 +478,13 @@ import Network
                 }
             }
         } else {
-            session.connect(device,password:secret)
+            session.connect(device,password:secret, desktop:isDesktop)
         }
     }
 
     private func receivedList(_ catalog: [Item]) {
         connected = true
+        desktopLogin = false
         active = []
         items = catalog
         changed()

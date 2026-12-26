@@ -18,7 +18,9 @@ struct PickerPanel: View {
     @ObservedObject var model: Workspace
     var body: some View {
         VStack(spacing:0) {
-            if model.stage == .setup {
+            if model.stage == .desktop, let view = model.desktop {
+                DesktopPanel(model: model, view: view)
+            } else if model.stage == .setup || (model.stage == .authenticating && model.desktopLogin && model.items.isEmpty) {
                 DevicesView(model:model)
             } else if model.stage == .browsing || model.stage == .connecting {
                 Spacer()
@@ -52,7 +54,9 @@ struct PickerPanel: View {
         .sheet(isPresented:$model.editing) {
             Setup(model:model, editing:true).frame(width:520,height:425)
         }
-        .sheet(isPresented:$model.settings) { Preferences(model:model) }
+        .sheet(isPresented:$model.settings, onDismiss: {
+            if let view = model.desktop { view.window?.makeFirstResponder(view) }
+        }) { Preferences(model:model) }
     }
 
     private var toolbar: some View {
@@ -167,11 +171,64 @@ struct PickerPanel: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if model.connected || model.screenClient == .embedded {
+                Button("内嵌桌面") { model.showDesktop() }
+                    .help(model.connected ? "在本次连接中显示整个桌面" : "登录后在 Paneport 中显示整个桌面")
+            }
             if model.connected { Button("断开连接") { model.disconnect() }.buttonStyle(.plain) }
             Button { model.requestOpen() } label: {
                 Text(model.chosen.count > 1 ? "打开 \(model.chosen.count) 个窗口" : "打开窗口")
             }.keyboardShortcut(.defaultAction).buttonStyle(PrimaryAction()).disabled(!model.canOpen)
         }.padding(.horizontal,26).frame(height:68).background(.background.opacity(0.45))
+    }
+}
+
+/// AppKit owns the decoder layer and the first responder. The hosting
+/// window stays the same when the user switches between desktop and picker.
+private struct DesktopSurface: NSViewRepresentable {
+    let view: DesktopView
+
+    func makeNSView(context: Context) -> DesktopView {
+        DispatchQueue.main.async { [weak view] in
+            guard let view, let window = view.window else { return }
+            window.makeFirstResponder(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: DesktopView, context: Context) {}
+    static func dismantleNSView(_ nsView: DesktopView, coordinator: ()) { nsView.releaseInput() }
+}
+
+private struct DesktopPanel: View {
+    @ObservedObject var model: Workspace
+    let view: DesktopView
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Label(model.device?.displayName ?? "远端桌面", systemImage: "display")
+                    .font(.headline).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if model.canSwitchToWindows {
+                    Button("应用与窗口") { model.showWindows() }
+                }
+                Button("断开连接") { model.disconnect() }
+                Button { view.releaseInput(); model.settings = true } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(IconAction()).accessibilityLabel("设置").help("设置")
+            }.padding(.horizontal, 16).frame(height: 44)
+            if !model.notice.isEmpty {
+                HStack {
+                    Text(model.notice).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button { model.notice = "" } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("关闭提示")
+                }.padding(10).background(.orange.opacity(0.1))
+            }
+            DesktopSurface(view: view).id(ObjectIdentifier(view))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+        }
     }
 }
 

@@ -1,5 +1,4 @@
 import AppKit
-import Network
 import SwiftUI
 
 private enum DevicePage: String, CaseIterable {
@@ -24,6 +23,8 @@ struct DevicesView: View {
     @State private var removing: KnownMac?
     @State private var pairAgain = false
     @State private var address = ""
+    @State private var entireScreen = false
+    @State private var account = ""
 
     var body: some View {
         Group {
@@ -114,10 +115,10 @@ struct DevicesView: View {
             Spacer()
             Divider().padding(.bottom, 7)
             Button { model.settings = true } label: {
-                Label("高级设置", systemImage: "gearshape")
+                Label("设置", systemImage: "gearshape")
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).keyboardShortcut(",").help("高级设置与 SSH 连接")
+            .buttonStyle(.plain).keyboardShortcut(",").help("屏幕共享方式与 SSH 连接")
             .padding(.horizontal, 12).padding(.bottom, 19)
         }
         .padding(.horizontal, 12).frame(width: 182).background(.bar)
@@ -139,7 +140,7 @@ struct DevicesView: View {
                     .accessibilityLabel("重新查找设备").help("重新查找设备 ⌘R")
                 }
                 Button { adding = true } label: {
-                    Label("添加地址", systemImage: "plus")
+                    Label("通过地址连接", systemImage: "plus")
                 }
                 .keyboardShortcut("n").popover(isPresented: $adding, arrowEdge: .bottom) {
                     addAddress
@@ -151,25 +152,40 @@ struct DevicesView: View {
 
     private var addAddress: some View {
         let host = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let numeric = host.allSatisfy { $0.isNumber || $0 == "." }
-        let valid = numeric ? IPv4Address(host) != nil : Endpoint(host: host, user: "mac").valid
+        let valid = ScreenSharing.destination(host) != nil
+        let needsAccount = entireScreen && model.screenClient == .embedded
+        let accountValid = Endpoint(host: host, user: account).valid
         return VStack(alignment: .leading, spacing: 12) {
-            Text("通过地址配对").font(.headline)
+            Text("连接另一台 Mac").font(.headline)
+            Picker("共享方式", selection: $entireScreen) {
+                Text("应用与窗口").tag(false)
+                Text("屏幕共享").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
             TextField("主机名或 IPv4 地址", text: $address)
                 .textFieldStyle(.roundedBorder).controlSize(.large)
                 .accessibilityLabel("主机名或 IPv4 地址")
-            Text(!host.isEmpty && !valid ? "请输入主机名或 IPv4 地址，无需端口号。" : "请在对方的 Paneport 中开启“共享这台 Mac”。")
+            if needsAccount {
+                TextField("远端账户短名称", text: $account)
+                    .textFieldStyle(.roundedBorder).controlSize(.large).disableAutocorrection(true)
+                    .accessibilityLabel("远端账户短名称")
+            }
+            Text(!host.isEmpty && !valid ? "请输入主机名或 IPv4 地址，无需端口号。" :
+                 needsAccount && !account.isEmpty && valid && !accountValid ? "请输入远端账户的短名称。" :
+                 needsAccount ? "仅连接桌面。若要在同一次登录中切换应用与窗口，请先配对。" :
+                 entireScreen ? "将在苹果“屏幕共享”中登录。" :
+                 "请在对方的 Paneport 中开启“共享这台 Mac”。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("取消") { adding = false }.keyboardShortcut(.cancelAction)
-                Button("请求配对") {
+                Button(entireScreen ? (needsAccount ? "下一步" : "打开屏幕共享") : "请求配对") {
                     adding = false
                     model.notice = ""
-                    center.pair(address: host)
-                }.keyboardShortcut(.defaultAction).disabled(!valid || center.busy)
+                    if entireScreen { model.shareScreen(.address(host, user: account)) }
+                    else { center.pair(address: host) }
+                }.keyboardShortcut(.defaultAction).disabled(!valid || (needsAccount && !accountValid) || center.busy)
             }
-        }.padding(18).frame(width: 314)
+        }.padding(18).frame(width: 330)
     }
 
     @ViewBuilder private var notice: some View {
@@ -208,7 +224,19 @@ struct DevicesView: View {
                         deviceRow(name: mac.name, online: online,
                                   detail: mac.canConnectHere ? "已授权访问本机" : "") {
                             if mac.canBrowse {
-                                Button(online ? "浏览窗口" : "尝试连接") {
+                                Button {
+                                    model.shareScreen(.paired(mac))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text("屏幕共享")
+                                        if model.screenClient == .apple {
+                                            Image(systemName: "arrow.up.right").font(.caption)
+                                        }
+                                    }
+                                }
+                                .accessibilityLabel("屏幕共享，" + mac.name)
+                                .help(model.screenClient == .apple ? "用苹果屏幕共享打开" : "在 Paneport 中打开整个桌面")
+                                Button("应用与窗口") {
                                     model.notice = ""
                                     center.message = ""
                                     model.browsePaired(mac)
@@ -313,8 +341,8 @@ struct DevicesView: View {
                             .toggleStyle(.switch).labelsHidden()
                     }
                 }
-                Text(center.sharing ? "关闭开关或退出 Paneport 即可停止共享。重新打开应用后需再次开启。"
-                     : "开启后，已授权设备可以查看普通 Chrome 窗口的标题和画面、移动窗口并调整大小。")
+                Text(center.sharing ? "关闭后停止应用与窗口共享。已登录的屏幕共享需单独断开。"
+                     : "授权的设备可获取本机账户短名称，查看并调整普通 Chrome 窗口。访问桌面仍需登录。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
                 HStack {
@@ -325,7 +353,7 @@ struct DevicesView: View {
                     settingsButton("com.apple.preference.security?Privacy_ScreenCapture", label: "打开屏幕录制设置")
                 }
                 HStack {
-                    permission("屏幕共享", detail: "如需通过键鼠操作，在系统设置里手动开启。")
+                    permission("屏幕共享", detail: "共享整个屏幕或使用远端键鼠时，请在系统设置中开启。")
                     settingsButton("com.apple.Sharing-Settings.extension", label: "打开共享设置")
                 }
                 let clients = center.devices.filter { $0.canConnectHere }
@@ -377,10 +405,10 @@ struct DevicesView: View {
     }
 
     private func removalEffect(_ mac: KnownMac) -> String {
-        var result = mac.canConnectHere ? "这台设备将无法再通过 Paneport 访问本机。" : ""
+        var result = mac.canConnectHere ? "这台设备将无法再通过 Paneport 访问本机的应用与窗口。" : ""
         if mac.canBrowse && !pairAgain { result += "你需要重新配对才能浏览对方的窗口。" }
         if pairAgain { result += "移除后，请从附近的 Mac 中选择设备并再次配对。" }
-        return result
+        return result + "已登录的屏幕共享需单独断开。"
     }
 
     private func verification(_ prompt: PairingPrompt) -> some View {
@@ -397,7 +425,7 @@ struct DevicesView: View {
                 .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                 .accessibilityLabel("配对码 " + prompt.code.map { String($0) }.joined(separator: " "))
             Text(prompt.incoming
-                ? "允许后，共享期间对方可以查看本机普通 Chrome 窗口的标题和画面、移动窗口并调整大小。"
+                ? "共享期间，对方可获取本机账户短名称，查看普通 Chrome 窗口的标题和画面，并移动或缩放窗口。访问桌面仍需登录。"
                 : "配对后，对方开启共享时，你可以查看对方普通 Chrome 窗口的标题和画面、移动窗口并调整大小。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if prompt.confirmed {

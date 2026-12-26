@@ -63,12 +63,48 @@ import Network
     }
 
     // Verify that the server, not just the client's UI, denies unpaired access.
-    static func checkUnpaired(_ identity: PeerIdentity, _ port: NWEndpoint.Port) async throws {
+    static func checkUnpaired(_ identity: PeerIdentity, _ port: NWEndpoint.Port,
+                              request: PeerMessage = PeerMessage(op: "control")) async throws {
         let link = PeerLink(NWConnection(host: "127.0.0.1", port: port, using: identity.parameters()))
         defer { link.close() }
         try await link.start()
-        try await link.send(PeerMessage(op: "control"))
+        try await link.send(request)
         try await denied { _ = try await link.receive() }
+    }
+
+    // A 0.2.1 host ignores the new flag and requires capture for every probe.
+    static func checkLegacyHost(_ host: PeerIdentity, viewer: PeerIdentity,
+                                defaults: UserDefaults, remote: KnownMac) async throws {
+        let params = host.parameters()
+        (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+        params.acceptLocalOnly = true
+        params.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: params, on: .any)
+        defer { listener.cancel() }
+        listener.newConnectionHandler = { connection in
+            Task { @MainActor in
+                let link = PeerLink(connection, inbound: true)
+                defer { link.close() }
+                try await link.start()
+                guard link.peerID == viewer.fingerprint, try await link.receive().op == "probe" else { return }
+                try await link.send(PeerMessage(op: "permission"))
+            }
+        }
+        var ready = false
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { Task { @MainActor in ready = true } }
+        }
+        listener.start(queue: .main)
+        try await wait("legacy host") { ready && listener.port != nil }
+        let client = DeviceCenter(defaults: defaults, identity: viewer, port: listener.port!, announce: false)
+        defer { client.stop() }
+        do {
+            _ = try await client.screenEndpoint(remote)
+            throw Failure("Legacy host without an account allowed screen login")
+        } catch PeerFailure.screenAccount {}
+        guard try await client.screenAddress(remote) == "127.0.0.1" else {
+            throw Failure("Legacy host refused an approved address-only probe")
+        }
     }
 
     static func disconnectBeforeCommit(_ server: DeviceCenter, _ identity: PeerIdentity) async throws {
@@ -116,8 +152,8 @@ import Network
         let host = try PeerIdentity.ephemeral()
         let a = try PeerIdentity.ephemeral()
         let b = try PeerIdentity.ephemeral()
-        func server() -> DeviceCenter {
-            DeviceCenter(defaults: stores[0], identity: host, port: .any, announce: false, captureAuthorized: { true })
+        func server(capture: Bool = true) -> DeviceCenter {
+            DeviceCenter(defaults: stores[0], identity: host, port: .any, announce: false, captureAuthorized: { capture })
         }
         func client(_ key: PeerIdentity, _ port: NWEndpoint.Port, _ store: Int) -> DeviceCenter {
             DeviceCenter(defaults: stores[store], identity: key, port: port, announce: false, captureAuthorized: { true })
@@ -150,7 +186,7 @@ import Network
 
         // Recreate the listener on a fresh port to test restored state without
         // weakening the production interval between incoming pairing requests.
-        let second = server()
+        let second = server(capture: false)
         defer { second.stop() }
         let secondPort = try await listen(second)
         let initiating = client(a, secondPort, 1)
@@ -158,6 +194,9 @@ import Network
         try await invite(initiating, second)
         initiating.confirm()
         try await checkUnpaired(a, secondPort)
+        try await checkUnpaired(a, secondPort, request: PeerMessage(op: "probe", screen: true))
+        let addressProbe = PeerMessage(op: "probe", name: "address", screen: true)
+        try await checkUnpaired(a, secondPort, request: addressProbe)
         guard initiating.pairing?.confirmed == true, second.devices.isEmpty, initiating.devices.isEmpty,
               HostService.requests == 0 else { throw Failure("One-sided client confirmation granted trust") }
         second.confirm()
@@ -167,8 +206,48 @@ import Network
               !remote.canConnectHere, viewer.id == a.fingerprint, viewer.localID == host.fingerprint,
               !viewer.canBrowse, viewer.canConnectHere else { throw Failure("Incorrect pairing roles") }
         try await denied { _ = try await second.resolve(viewer) }
+        try await denied { _ = try await second.screenEndpoint(viewer) }
+        try await denied { _ = try await second.screenAddress(viewer) }
+        do {
+            _ = try await initiating.resolve(remote)
+            throw Failure("Window access without capture permission")
+        } catch PeerFailure.permission {}
+        let desktop = try await initiating.screenEndpoint(remote)
+        guard desktop.host == "127.0.0.1", desktop.user == NSUserName(), desktop.peerID == host.fingerprint,
+              desktop.alias == remote.name, desktop.valid, HostService.requests == 0 else {
+            throw Failure("Invalid screen endpoint or unexpected window channel")
+        }
+        guard try await initiating.screenAddress(remote) == desktop.host else {
+            throw Failure("Address-only probe returned the wrong host")
+        }
+        let addressLink = PeerLink(NWConnection(host: "127.0.0.1", port: secondPort, using: a.parameters()))
+        defer { addressLink.close() }
+        try await addressLink.start()
+        try await addressLink.send(addressProbe)
+        let addressReply = try await addressLink.receive()
+        guard addressReply.op == "address", addressReply.user == nil else {
+            throw Failure("Address-only probe disclosed an account")
+        }
+        // A desktop probe must not upgrade access to Chrome, even if the
+        // caller attaches the same flag to a window operation.
+        let blocked = PeerLink(NWConnection(host: "127.0.0.1", port: secondPort, using: a.parameters()))
+        defer { blocked.close() }
+        try await blocked.start()
+        try await blocked.send(PeerMessage(op: "control", screen: true))
+        do {
+            _ = try await blocked.receive()
+            throw Failure("Screen flag granted control without capture permission")
+        } catch PeerFailure.permission {}
+        guard HostService.requests == 0 else { throw Failure("Unexpected host request") }
+        let cancelled = Task { try await initiating.screenEndpoint(remote) }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            throw Failure("Cancelled request returned a screen endpoint")
+        } catch is CancellationError {}
         initiating.stop()
         second.stop()
+        try await checkLegacyHost(host, viewer: a, defaults: stores[1], remote: remote)
 
         let sharing = server()
         defer { sharing.stop() }
@@ -182,13 +261,19 @@ import Network
         let wrongIdentity = client(b, port, 1)
         defer { wrongIdentity.stop() }
         try await denied { _ = try await wrongIdentity.resolve(remote) }
+        try await denied { _ = try await wrongIdentity.screenEndpoint(remote) }
+        try await denied { _ = try await wrongIdentity.screenAddress(remote) }
         let replacement = DeviceCenter(defaults: stores[0], identity: b, port: .any, announce: false, captureAuthorized: { true })
         defer { replacement.stop() }
         let rerouted = client(a, try await listen(replacement), 1)
         defer { rerouted.stop() }
         try await denied { _ = try await rerouted.resolve(remote) }
+        try await denied { _ = try await rerouted.screenEndpoint(remote) }
+        try await denied { _ = try await rerouted.screenAddress(remote) }
         let endpoint = try await viewerA.resolve(remote)
-        guard endpoint.host == "127.0.0.1", endpoint.peerID == host.fingerprint, endpoint.valid else {
+        guard endpoint.host == "127.0.0.1", endpoint.peerID == host.fingerprint, endpoint.valid,
+              try await viewerA.screenEndpoint(remote) == endpoint,
+              try await viewerA.screenAddress(remote) == endpoint.host, HostService.requests == 0 else {
             throw Failure("Resolved the wrong endpoint")
         }
         try await invite(viewerB, sharing)
@@ -217,6 +302,8 @@ import Network
         guard removed == a.fingerprint, HostService.opened.isEmpty,
               server().devices.map(\.id) == [b.fingerprint] else { throw Failure("Revocation not persisted") }
         try await denied { _ = try await viewerA.resolve(remote) }
+        try await denied { _ = try await viewerA.screenEndpoint(remote) }
+        try await denied { _ = try await viewerA.screenAddress(remote) }
         try await checkUnpaired(a, port)
         let stale = try viewerA.open(endpoint, kind: "control")
         defer { stale.close() }
@@ -224,7 +311,9 @@ import Network
         guard HostService.requests == 2 else { throw Failure("Revoked peer reached the host") }
         _ = try await viewerB.resolve(viewerB.devices[0])
         viewerA.forget(remote)
+        try await denied { _ = try await viewerA.screenEndpoint(remote) }
+        try await denied { _ = try await viewerA.screenAddress(remote) }
         try await denied { _ = try viewerA.open(endpoint, kind: "control") }
-        print("Pairing, refusal, saved permissions, control relay and selective revocation passed")
+        print("Pairing, screen authentication, refusal, saved permissions, control relay and selective revocation passed")
     }
 }

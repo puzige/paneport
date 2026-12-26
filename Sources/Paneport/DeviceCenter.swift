@@ -338,7 +338,15 @@ struct PairingPrompt {
                     return
                 }
                 if request.op == "probe" {
-                    guard captureAuthorized() else {
+                    // The system client handles its own login. Don't send a username.
+                    if request.screen == true, request.name == "address" {
+                        try await link.send(PeerMessage(op: "address"))
+                        link.close()
+                        return
+                    }
+                    // A desktop login needs only the approved host account.
+                    // Window requests still enforce capture permission separately.
+                    guard request.screen == true || captureAuthorized() else {
                         try await link.send(PeerMessage(op: "permission"))
                         link.close()
                         return
@@ -491,21 +499,53 @@ struct PairingPrompt {
     }
 
     func resolve(_ mac: KnownMac) async throws -> Endpoint {
+        guard let endpoint = try await probe(mac, .windows).endpoint else { throw PeerFailure.malformed }
+        return endpoint
+    }
+
+    func screenEndpoint(_ mac: KnownMac) async throws -> Endpoint {
+        guard let endpoint = try await probe(mac, .desktop).endpoint else { throw PeerFailure.screenAccount }
+        return endpoint
+    }
+
+    func screenAddress(_ mac: KnownMac) async throws -> String {
+        try await probe(mac, .address).address
+    }
+
+    private enum Probe { case windows, desktop, address }
+
+    private func probe(_ mac: KnownMac, _ purpose: Probe) async throws -> (address: String, endpoint: Endpoint?) {
+        try Task.checkCancellation()
         let key = try await load()
-        guard approved(mac.id)?.canBrowse == true else { throw PeerFailure.trust }
-        let link = outbound(services[mac.id] ?? route(mac.address), key)
-        defer { link.close() }
-        try await link.start()
-        guard link.peerID == mac.id, let address = link.address else { throw PeerFailure.trust }
-        try await link.send(PeerMessage(op: "probe"))
-        let reply = try await link.receive()
-        guard reply.op == "ready", let user = reply.user, approved(mac.id)?.canBrowse == true else {
+        try Task.checkCancellation()
+        guard mac.localID == key.fingerprint, let saved = approved(mac.id), saved.canBrowse else {
             throw PeerFailure.trust
         }
-        let endpoint = Endpoint(host: address, user: user, peerID: mac.id, alias: mac.name)
+        let link = outbound(services[mac.id] ?? route(saved.address), key)
+        defer { link.close() }
+        try await link.start()
+        try Task.checkCancellation()
+        guard link.peerID == mac.id, let address = link.address, approved(mac.id)?.canBrowse == true else {
+            throw PeerFailure.trust
+        }
+        try await link.send(PeerMessage(op: "probe", name: purpose == .address ? "address" : nil,
+                                        screen: purpose == .windows ? nil : true))
+        let reply: PeerMessage?
+        do { reply = try await link.receive() }
+        catch PeerFailure.permission where purpose != .windows {
+            // 0.2.1 checks peer approval before declining capture. This proves
+            // the address, but does not provide an account for in-app login.
+            reply = nil
+        }
+        try Task.checkCancellation()
+        guard approved(mac.id)?.canBrowse == true else { throw PeerFailure.trust }
+        guard let reply else { return (address, nil) }
+        if purpose == .address, reply.op == "address" { return (address, nil) }
+        guard reply.op == "ready", let user = reply.user else { throw PeerFailure.malformed }
+        let endpoint = Endpoint(host: address, user: user, peerID: mac.id, alias: saved.name)
         guard endpoint.valid else { throw PeerFailure.malformed }
-        if address != mac.address { try save(link, name: mac.name) }
-        return endpoint
+        if address != saved.address { try save(link, name: saved.name) }
+        return (address, endpoint)
     }
 
     func open(_ endpoint: Endpoint, kind: String, number: UInt32 = 0, pid: Int32 = 0) throws -> LocalChannel {
