@@ -1,0 +1,97 @@
+diff --git a/Sources/RFBTransport/Session/AppleMediaResiliencyFeedback.swift b/Sources/RFBTransport/Session/AppleMediaResiliencyFeedback.swift
+index 6770faa..1423d79 100644
+--- a/Sources/RFBTransport/Session/AppleMediaResiliencyFeedback.swift
++++ b/Sources/RFBTransport/Session/AppleMediaResiliencyFeedback.swift
+@@ -181,14 +181,14 @@ func appleMediaSenderReportTiming(
+         | UInt32(rtcp[base + 5]) << 16
+         | UInt32(rtcp[base + 6]) << 8
+         | UInt32(rtcp[base + 7])
+-    let ntpTimestamp = UInt64(rtcp[base + 8]) << 56
+-        | UInt64(rtcp[base + 9]) << 48
+-        | UInt64(rtcp[base + 10]) << 40
+-        | UInt64(rtcp[base + 11]) << 32
+-        | UInt64(rtcp[base + 12]) << 24
+-        | UInt64(rtcp[base + 13]) << 16
+-        | UInt64(rtcp[base + 14]) << 8
+-        | UInt64(rtcp[base + 15])
++    var ntpTimestamp = UInt64(rtcp[base + 8]) << 56
++    ntpTimestamp |= UInt64(rtcp[base + 9]) << 48
++    ntpTimestamp |= UInt64(rtcp[base + 10]) << 40
++    ntpTimestamp |= UInt64(rtcp[base + 11]) << 32
++    ntpTimestamp |= UInt64(rtcp[base + 12]) << 24
++    ntpTimestamp |= UInt64(rtcp[base + 13]) << 16
++    ntpTimestamp |= UInt64(rtcp[base + 14]) << 8
++    ntpTimestamp |= UInt64(rtcp[base + 15])
+     let lsr = UInt32(rtcp[base + 10]) << 24
+         | UInt32(rtcp[base + 11]) << 16
+         | UInt32(rtcp[base + 12]) << 8
+diff --git a/Sources/rootshellVNC/API/VNCClipboardSynchronizer.swift b/Sources/rootshellVNC/API/VNCClipboardSynchronizer.swift
+index ecc2fe0..71f0347 100644
+--- a/Sources/rootshellVNC/API/VNCClipboardSynchronizer.swift
++++ b/Sources/rootshellVNC/API/VNCClipboardSynchronizer.swift
+@@ -472,7 +472,8 @@ public final class VNCClipboardSynchronizer {
+         }
+     }
+
+-    isolated deinit {
++    deinit {
++        MainActor.assumeIsolated {
+         monitoringTask?.cancel()
+         normalizationTask?.cancel()
+         if let clipboardChangeObserver {
+@@ -493,6 +494,7 @@ public final class VNCClipboardSynchronizer {
+         }
+     }
+
++    }
+     /// Send the device's clipboard to the remote server, keeping every
+     /// representation the server can receive.
+     public func sendClipboard() {
+diff --git a/Sources/rootshellVNC/Views/ConnectionStatusOverlay.swift b/Sources/rootshellVNC/Views/ConnectionStatusOverlay.swift
+index b8175ed..0c382a1 100644
+--- a/Sources/rootshellVNC/Views/ConnectionStatusOverlay.swift
++++ b/Sources/rootshellVNC/Views/ConnectionStatusOverlay.swift
+@@ -84,7 +84,7 @@ private struct GlassStatusCardModifier: ViewModifier {
+     @Environment(\.vncChromeGlassTint) private var glassTint
+
+     func body(content: Content) -> some View {
+-        #if os(visionOS)
++        #if os(visionOS) || compiler(<6.2)
+         // No glass API here; material matches the pre-26 fallback and drops
+         // the host tint along with it.
+         content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+diff --git a/Sources/rootshellVNC/Views/RemoteDesktopView.swift b/Sources/rootshellVNC/Views/RemoteDesktopView.swift
+index 2b14a0b..da2aaa3 100644
+--- a/Sources/rootshellVNC/Views/RemoteDesktopView.swift
++++ b/Sources/rootshellVNC/Views/RemoteDesktopView.swift
+@@ -1457,7 +1457,7 @@ struct HUDButtonChromeModifier: ViewModifier {
+
+     @ViewBuilder
+     private func chrome(_ content: Content) -> some View {
+-        #if os(visionOS)
++        #if os(visionOS) || compiler(<6.2)
+         content.background(.ultraThinMaterial, in: Circle())
+         #else
+         if #available(iOS 26.0, macOS 26.0, macCatalyst 26.0, *) {
+diff --git a/Sources/rootshellVNC/Views/VNCBrightnessPresenter.swift b/Sources/rootshellVNC/Views/VNCBrightnessPresenter.swift
+index 8bd6b12..2df21ad 100644
+--- a/Sources/rootshellVNC/Views/VNCBrightnessPresenter.swift
++++ b/Sources/rootshellVNC/Views/VNCBrightnessPresenter.swift
+@@ -27,7 +27,7 @@ enum VNCBrightnessCapability {
+
+     @MainActor
+     static func prepareForEDR(_ layer: CALayer) {
+-        #if !os(visionOS)
++        #if !os(visionOS) && compiler(>=6.2)
+         if #available(iOS 26.0, macCatalyst 26.0, macOS 26.0, *) {
+             layer.preferredDynamicRange = .high
+         }
+@@ -36,7 +36,7 @@ enum VNCBrightnessCapability {
+
+     @MainActor
+     static func setContentHeadroom(_ gain: Double, on layer: CALayer) {
+-        #if !os(visionOS)
++        #if !os(visionOS) && compiler(>=6.2)
+         if #available(iOS 26.0, macCatalyst 26.0, macOS 26.0, *) {
+             layer.contentsHeadroom = CGFloat(gain)
+         }
