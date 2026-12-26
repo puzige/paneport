@@ -1,49 +1,6 @@
 import Cocoa
 
-struct Item: Identifiable, Decodable, Hashable {
-    let id: String
-    let title: String
-    let width: Int
-    let height: Int
-    let number: UInt32?
-    let pid: Int32?
-
-    init(id: String, title: String, width: Int, height: Int, number: UInt32? = nil, pid: Int32? = nil) {
-        self.id = id
-        self.title = title
-        self.width = width
-        self.height = height
-        self.number = number
-        self.pid = pid
-    }
-}
-
-struct RemoteBox: Decodable {
-    let x, y, width, height: Int
-    var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
-
-    var valid: Bool {
-        (540...2048).contains(width) && (340...960).contains(height) &&
-            (min(0, 1920 - width)...max(0, 1920 - width)).contains(x) &&
-            (0...(1080 - height)).contains(y)
-    }
-}
-
-struct RemoteWindow: Decodable {
-    let id: String
-    let box: RemoteBox
-    let clear, focus: Bool
-    let number: UInt32
-    let pid: Int32
-}
-
-struct ChromeReply: Decodable {
-    let states: [RemoteWindow]?
-    let items: [Item]?
-    let error: String?
-}
-
-/// One command in flight per SSH connection. The remote script owns only the
+/// One command in flight per control connection. The remote script owns only the
 /// windows selected through this connection and releases them on EOF.
 @MainActor final class Chrome {
     var onEnd: (() -> Void)?
@@ -52,6 +9,7 @@ struct ChromeReply: Decodable {
 
     private let endpoint: Endpoint
     private let process = Process()
+    private var direct: LocalChannel?
     private let input = Pipe()
     private let output = Pipe()
     private let diagnostics = Pipe()
@@ -60,12 +18,27 @@ struct ChromeReply: Decodable {
     private var buffer = Data()
     private var pending: ((ChromeReply) -> Void)?
 
-    init(endpoint: Endpoint) { self.endpoint = endpoint }
+    private let center: DeviceCenter
+    init(endpoint: Endpoint, center: DeviceCenter? = nil) {
+        self.endpoint = endpoint
+        self.center = center ?? .shared
+    }
 
     func start() throws {
         guard endpoint.valid else { throw URLError(.badURL) }
         // A dropped SSH connection must surface through onEnd, not SIGPIPE.
         signal(SIGPIPE, SIG_IGN)
+        if endpoint.peerID != nil {
+            let local=try center.open(endpoint,kind:"control")
+            direct=local
+            hint="远端窗口连接中断。请检查对方共享开关和 Chrome 自动化权限。"
+            local.read.readabilityHandler = { [weak self] handle in
+                let bytes=handle.availableData
+                if bytes.isEmpty { handle.readabilityHandler=nil }
+                DispatchQueue.main.async { self?.receive(bytes) }
+            }
+            return
+        }
         guard let url = Bundle.main.url(forResource: "Chrome", withExtension: "js") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -142,12 +115,12 @@ struct ChromeReply: Decodable {
     }
 
     func send(_ command: [String: Any], _ callback: @escaping (ChromeReply) -> Void) {
-        guard !busy, process.isRunning else { finish(); return }
+        guard !busy, direct != nil || process.isRunning else { finish(); return }
         pending = callback
         sent = Date()
         do {
             let data = try JSONSerialization.data(withJSONObject: command)
-            try input.fileHandleForWriting.write(contentsOf: data + Data([10]))
+            try (direct?.write ?? input.fileHandleForWriting).write(contentsOf: data + Data([10]))
         } catch {
             finish()
         }
@@ -162,6 +135,12 @@ struct ChromeReply: Decodable {
     func stop() {
         onEnd = nil
         pending = nil
+        if let local=direct {
+            direct=nil
+            local.read.readabilityHandler=nil
+            local.close()
+            return
+        }
         try? input.fileHandleForWriting.close()
         // Let JXA's finally block restore geometry before ending a stalled SSH.
         guard process.isRunning else { return }

@@ -19,7 +19,7 @@ struct PickerPanel: View {
     var body: some View {
         VStack(spacing:0) {
             if model.stage == .setup {
-                Setup(model:model, editing:false)
+                DevicesView(model:model)
             } else if model.stage == .browsing || model.stage == .connecting {
                 Spacer()
                 ProgressView().controlSize(.regular)
@@ -58,6 +58,15 @@ struct PickerPanel: View {
     private var toolbar: some View {
         HStack {
             Menu {
+                ForEach(DeviceCenter.shared.devices.filter(\.canBrowse)) { mac in
+                    Button {
+                        if mac.id != model.device?.peerID { model.browsePaired(mac) }
+                    } label: {
+                        if mac.id == model.device?.peerID { Label(mac.name,systemImage:"checkmark") }
+                        else { Text(mac.name) }
+                    }
+                }
+                if !model.devices.isEmpty { Divider() }
                 ForEach(model.devices) { d in
                     Button { if d != model.device { model.browse(d) } } label: {
                         if d == model.device { Label(d.id,systemImage:"checkmark") }
@@ -65,8 +74,7 @@ struct PickerPanel: View {
                     }
                 }
                 Divider()
-                Button("添加 Mac…") { model.editing = true }
-                if model.connected { Button("断开连接") { model.disconnect() } }
+                Button(model.connected ? "断开并返回设备管理…" : "设备管理…") { model.disconnect() }
             } label: {
                 HStack(spacing:7) {
                     Image(systemName:"desktopcomputer").font(.system(size:15,weight:.medium))

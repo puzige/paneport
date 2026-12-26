@@ -1,0 +1,420 @@
+import AppKit
+import Network
+import SwiftUI
+
+private enum DevicePage: String, CaseIterable {
+    case mine = "我的设备"
+    case nearby = "附近的 Mac"
+    case sharing = "共享这台 Mac"
+
+    var symbol: String {
+        switch self {
+        case .mine: return "desktopcomputer"
+        case .nearby: return "dot.radiowaves.left.and.right"
+        case .sharing: return "rectangle.on.rectangle"
+        }
+    }
+}
+
+struct DevicesView: View {
+    @ObservedObject var model: Workspace
+    @ObservedObject private var center = DeviceCenter.shared
+    @State private var page: DevicePage = .mine
+    @State private var adding = false
+    @State private var removing: KnownMac?
+    @State private var pairAgain = false
+    @State private var address = ""
+
+    var body: some View {
+        Group {
+            if let prompt = center.pairing {
+                verification(prompt)
+            } else {
+                HStack(spacing: 0) {
+                    sidebar
+                    Divider()
+                    VStack(alignment: .leading, spacing: 0) {
+                        header
+                        notice
+                        switch page {
+                        case .mine: knownDevices
+                        case .nearby: discovery
+                        case .sharing: sharing
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 26)
+                }
+            }
+        }
+        .onAppear {
+            if center.devices.isEmpty && model.notice.isEmpty { page = .nearby }
+        }
+        .onChange(of: center.pairing != nil, initial: true) { _, pairing in
+            if pairing {
+                model.settings = false
+                model.editing = false
+                adding = false
+                removing = nil
+            }
+        }
+        .onChange(of: center.devices) { previous, current in
+            if current.contains(where: { mac in
+                mac.canBrowse && !previous.contains(where: { $0.id == mac.id && $0.canBrowse })
+            }) { page = .mine }
+        }
+        .onChange(of: page) { _, value in
+            if value == .sharing { center.refreshPermissions() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if page == .sharing { center.refreshPermissions() }
+        }
+        .alert(removalTitle, isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { mac in
+            Button("取消", role: .cancel) {}
+            Button(pairAgain ? "移除并查找" : "移除配对", role: .destructive) {
+                center.forget(mac)
+                if pairAgain {
+                    page = .nearby
+                    center.discover()
+                }
+            }
+        } message: { mac in
+            Text(removalEffect(mac))
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 9) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 34, height: 34)
+                Text("Paneport").font(.system(size: 17, weight: .semibold))
+            }
+            .padding(.leading, 7).frame(height: 64)
+            ForEach(DevicePage.allCases, id: \.self) { tab in
+                let selected = page == tab
+                Button { page = tab } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: tab.symbol).frame(width: 20).foregroundStyle(.tint)
+                        Text(tab.rawValue).lineLimit(1).minimumScaleFactor(0.88)
+                            .fontWeight(selected ? .medium : .regular)
+                        Spacer(minLength: 0)
+                        if tab == .sharing && center.sharing {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                .accessibilityLabel("共享已开启")
+                        }
+                    }
+                    .padding(.horizontal, 10).frame(height: 35)
+                    .background(selected ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            Spacer()
+            Divider().padding(.bottom, 7)
+            Button { model.settings = true } label: {
+                Label("高级设置", systemImage: "gearshape")
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).keyboardShortcut(",").help("高级设置与 SSH 连接")
+            .padding(.horizontal, 12).padding(.bottom, 19)
+        }
+        .padding(.horizontal, 12).frame(width: 182).background(.bar)
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Text(page.rawValue).font(.system(size: 21, weight: .semibold))
+            if center.busy {
+                ProgressView().controlSize(.small).accessibilityLabel("正在连接")
+            }
+            Spacer()
+            if page != .sharing {
+                if page != .nearby || !center.nearby.isEmpty {
+                    Button { center.discover() } label: {
+                        Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless).keyboardShortcut("r")
+                    .accessibilityLabel("重新查找设备").help("重新查找设备 ⌘R")
+                }
+                Button { adding = true } label: {
+                    Label("添加地址", systemImage: "plus")
+                }
+                .keyboardShortcut("n").popover(isPresented: $adding, arrowEdge: .bottom) {
+                    addAddress
+                }
+            }
+        }
+        .disabled(center.busy).frame(height: 68)
+    }
+
+    private var addAddress: some View {
+        let host = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let numeric = host.allSatisfy { $0.isNumber || $0 == "." }
+        let valid = numeric ? IPv4Address(host) != nil : Endpoint(host: host, user: "mac").valid
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("通过地址配对").font(.headline)
+            TextField("主机名或 IPv4 地址", text: $address)
+                .textFieldStyle(.roundedBorder).controlSize(.large)
+                .accessibilityLabel("主机名或 IPv4 地址")
+            Text(!host.isEmpty && !valid ? "请输入主机名或 IPv4 地址，无需端口号。" : "请在对方的 Paneport 中开启“共享这台 Mac”。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消") { adding = false }.keyboardShortcut(.cancelAction)
+                Button("请求配对") {
+                    adding = false
+                    model.notice = ""
+                    center.pair(address: host)
+                }.keyboardShortcut(.defaultAction).disabled(!valid || center.busy)
+            }
+        }.padding(18).frame(width: 314)
+    }
+
+    @ViewBuilder private var notice: some View {
+        let message = center.message.isEmpty ? model.notice : center.message
+        if !message.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "info.circle.fill").foregroundStyle(.tint)
+                Text(message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if center.needsNetworkPermission {
+                    settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开本地网络设置")
+                }
+                Spacer(minLength: 0)
+                Button {
+                    if center.message.isEmpty { model.notice = "" } else { center.message = "" }
+                } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).accessibilityLabel("关闭提示")
+            }
+            .padding(12).background(.tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            .padding(.bottom, 12)
+        }
+    }
+
+    @ViewBuilder private var knownDevices: some View {
+        if center.devices.isEmpty {
+            empty(symbol: "desktopcomputer", title: "还没有配对的 Mac") {
+                Button("查找附近的 Mac") { page = .nearby }.buttonStyle(PrimaryAction())
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(center.devices) { mac in
+                        let online = center.isOnline(mac)
+                        deviceRow(name: mac.name, online: online,
+                                  detail: mac.canConnectHere ? "已授权访问本机" : "") {
+                            if mac.canBrowse {
+                                Button(online ? "浏览窗口" : "尝试连接") {
+                                    model.notice = ""
+                                    center.message = ""
+                                    model.browsePaired(mac)
+                                }
+                                .help(online ? "浏览这台 Mac 的窗口" : "尝试使用上次的地址连接")
+                            } else if let peer = center.nearby.first(where: { $0.id == mac.id }) {
+                                Button("请求访问") { pair(peer) }
+                            }
+                            Menu {
+                                Button("重新配对…") { remove(mac, thenPair: true) }
+                                Button("移除配对…", role: .destructive) { remove(mac) }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").font(.system(size: 16))
+                            }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            .accessibilityLabel("管理\(mac.name)").help("管理设备")
+                        }
+                    }
+                }.padding(.bottom, 20)
+            }
+        }
+    }
+
+    @ViewBuilder private var discovery: some View {
+        if center.nearby.isEmpty {
+            empty(symbol: "dot.radiowaves.left.and.right",
+                  title: center.scanning ? "暂未发现新的 Mac" : "无法查找附近的 Mac") {
+                Text("请确认两台 Mac 在同一局域网，并在另一台 Mac 的 Paneport 中开启“共享这台 Mac”。")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).frame(maxWidth: 305)
+                HStack(spacing: 10) {
+                    if !center.scanning {
+                        settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开本地网络设置")
+                    }
+                    Button("重新查找") { center.discover() }.buttonStyle(PrimaryAction()).keyboardShortcut("r")
+                }
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(center.nearby) { mac in
+                        deviceRow(name: mac.name, online: true, detail: "") {
+                            Button("配对") { pair(mac) }
+                        }
+                    }
+                }.padding(.bottom, 20)
+            }
+        }
+    }
+
+    private func empty<Content: View>(symbol: String, title: String,
+                                      @ViewBuilder actions: () -> Content) -> some View {
+        VStack(spacing: 15) {
+            Image(systemName: symbol).font(.system(size: 47, weight: .light))
+                .foregroundStyle(.tint).accessibilityHidden(true)
+            Text(title).font(.title3.weight(.medium))
+            actions()
+        }
+        .disabled(center.busy).padding(.bottom, 46).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func deviceRow<Content: View>(name: String, online: Bool, detail: String,
+                                         @ViewBuilder actions: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "desktopcomputer").font(.system(size: 22, weight: .regular))
+                .foregroundStyle(online ? Color.accentColor : Color.secondary)
+                .frame(width: 42, height: 42)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).lineLimit(1).truncationMode(.middle).font(.system(size: 14, weight: .medium)).help(name)
+                HStack(spacing: 5) {
+                    Circle().fill(online ? .green : .secondary).frame(width: 7, height: 7)
+                    Text(online ? "在线" : "离线")
+                    if !detail.isEmpty { Text("·  " + detail) }
+                }.font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            actions().disabled(center.busy)
+        }
+        .padding(15)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    private var sharing: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: "desktopcomputer").font(.system(size: 27)).foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(DeviceCenter.localName).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(center.opening ? "正在开启共享…" : center.sharing ? "共享已开启" : "共享已关闭")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if center.opening {
+                        ProgressView().controlSize(.small)
+                        Button("取消") { center.setSharing(false) }
+                    } else {
+                        Toggle("共享这台 Mac", isOn: Binding(get: { center.sharing }, set: { center.setSharing($0) }))
+                            .toggleStyle(.switch).labelsHidden()
+                    }
+                }
+                Text(center.sharing ? "关闭开关或退出 Paneport 即可停止共享。重新打开应用后需再次开启。"
+                     : "开启后，已授权设备可以查看普通 Chrome 窗口的标题和画面、移动窗口并调整大小。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                HStack {
+                    permission("屏幕录制", detail: center.captureAllowed ? "已允许" : "显示窗口预览和画面需要此权限。")
+                    if !center.captureAllowed {
+                        Button("请求权限") { center.requestCapture() }
+                    }
+                    settingsButton("com.apple.preference.security?Privacy_ScreenCapture", label: "打开屏幕录制设置")
+                }
+                HStack {
+                    permission("屏幕共享", detail: "如需通过键鼠操作，在系统设置里手动开启。")
+                    settingsButton("com.apple.Sharing-Settings.extension", label: "打开共享设置")
+                }
+                let clients = center.devices.filter { $0.canConnectHere }
+                if !clients.isEmpty {
+                    Divider()
+                    Text("已授权的设备").font(.headline)
+                    ForEach(clients) { mac in
+                        HStack {
+                            Text(mac.name).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Button("撤销访问…") { remove(mac) }
+                        }
+                    }
+                }
+            }.padding(.bottom, 20)
+        }
+    }
+
+    private func permission(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).fontWeight(.medium)
+            Text(detail).foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func settingsButton(_ pane: String, label: String) -> some View {
+        Button {
+            guard let url = URL(string: "x-apple.systempreferences:" + pane), NSWorkspace.shared.open(url) else {
+                center.message = "请手动打开“系统设置”，找到对应的共享或隐私选项。"
+                return
+            }
+        } label: { Label("系统设置", systemImage: "arrow.up.right") }
+            .accessibilityLabel(label).help(label)
+    }
+
+    private func pair(_ peer: NearbyMac) {
+        model.notice = ""
+        center.pair(peer)
+    }
+
+    private func remove(_ mac: KnownMac, thenPair: Bool = false) {
+        pairAgain = thenPair
+        removing = mac
+    }
+
+    private var removalTitle: String {
+        guard let mac = removing else { return "" }
+        return pairAgain ? "与“\(mac.name)”重新配对？" : "移除与“\(mac.name)”的配对？"
+    }
+
+    private func removalEffect(_ mac: KnownMac) -> String {
+        var result = mac.canConnectHere ? "这台设备将无法再通过 Paneport 访问本机。" : ""
+        if mac.canBrowse && !pairAgain { result += "你需要重新配对才能浏览对方的窗口。" }
+        if pairAgain { result += "移除后，请从附近的 Mac 中选择设备并再次配对。" }
+        return result
+    }
+
+    private func verification(_ prompt: PairingPrompt) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "lock.shield").font(.system(size: 42, weight: .light))
+                .foregroundStyle(.tint).accessibilityHidden(true)
+            Text(prompt.incoming ? "允许“\(prompt.name)”访问这台 Mac？" : "与“\(prompt.name)”配对")
+                .font(.title2.bold()).lineLimit(2).truncationMode(.middle)
+            Text("请核对两台 Mac 上的配对码，只有完全相同时才确认。")
+                .foregroundStyle(.secondary)
+            Text(verbatim: prompt.code).font(.system(size: 35, weight: .semibold, design: .monospaced))
+                .lineLimit(1).minimumScaleFactor(0.70)
+                .tracking(5).padding(.vertical, 12).padding(.horizontal, 25)
+                .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityLabel("配对码 " + prompt.code.map { String($0) }.joined(separator: " "))
+            Text(prompt.incoming
+                ? "允许后，共享期间对方可以查看本机普通 Chrome 窗口的标题和画面、移动窗口并调整大小。"
+                : "配对后，对方开启共享时，你可以查看对方普通 Chrome 窗口的标题和画面、移动窗口并调整大小。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if prompt.confirmed {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在等待对方确认…")
+                    Button("取消") { center.reject() }.keyboardShortcut(.cancelAction)
+                }
+            } else {
+                HStack(spacing: 16) {
+                    Button("拒绝") { center.reject() }.keyboardShortcut(.cancelAction)
+                    Button(prompt.incoming ? "核对一致，允许访问" : "核对一致，确认配对") {
+                        guard let current = center.pairing, current.name == prompt.name,
+                              current.code == prompt.code, current.incoming == prompt.incoming, !current.confirmed else { return }
+                        center.confirm()
+                    }.buttonStyle(PrimaryAction())
+                }
+            }
+        }
+        .multilineTextAlignment(.center).frame(maxWidth: 405)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

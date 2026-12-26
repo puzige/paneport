@@ -1,4 +1,4 @@
-// Private, session-scoped control channel. Images travel on independent SSH pipes.
+// Private, session-scoped control channel. Images travel over separate video and still channels.
 ObjC.import('Foundation')
 ObjC.import('AppKit')
 ObjC.import('CoreGraphics')

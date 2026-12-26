@@ -48,6 +48,15 @@ extension Foundation.Bundle {{
     subprocess.run(["swiftc", *target, "-module-name", module, "-c", accessor, "-o", obj], check=True)
     objects.append(obj)
 
+# Reuse the capture core. Exclude the standalone host UI and Unix listener.
+bridge = stage / "Capture.h"
+bridge.write_text("#include <stdint.h>\nvoid paneportCapture(int, uint32_t, int32_t, int);\n")
+for name in ["Host", "Video"]:
+    obj = stage / f"Capture{name}.o"
+    subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-O2", "-DPANEPORT_EMBEDDED",
+                    "-target", target[1], "-c", f"Host/{name}.m", "-o", obj], check=True)
+    objects.append(obj)
+
 filelist = stage / "Paneport.LinkFileList"
 filelist.write_text("".join(f"{obj}\n" for obj in objects))
 command = next(cmd for cmd in plan["swiftCommands"].values() if cmd["moduleName"] == "rootshellVNC")
@@ -58,5 +67,8 @@ for arg in command["otherArguments"]:
 
 sources = sorted(Path("Sources/Paneport").glob("*.swift"))
 subprocess.run(["swiftc", *target, "-O", "-module-name", "Paneport", "-I", build / "Modules",
+                "-import-objc-header", bridge, "-framework", "ScreenCaptureKit",
+                "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox",
+                "-framework", "ImageIO",
                 *flags, *sources, "-Xlinker", "-filelist", "-Xlinker", filelist,
                 "-o", output / "MacOS/Paneport", "-lz", "-lc++"], check=True)

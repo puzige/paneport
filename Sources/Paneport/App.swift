@@ -63,11 +63,23 @@ import SwiftUI
             guard let self else { return }
             self.statusItem.button?.toolTip = self.model.connected ? "Paneport · 已连接" : "Paneport"
         }
+        let center=DeviceCenter.shared
+        center.presentRequest = { [weak self] in
+            guard let self,self.model.stage == .setup else { return false }
+            self.show()
+            return true
+        }
+        center.onRemoval = { [weak self] id in
+            guard let self,self.model.device?.peerID == id else { return }
+            self.model.disconnect()
+            self.model.device=nil
+        }
         show()
+        center.discover()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === panel { model.disconnect();panel.orderOut(nil); return false }
+        if sender === panel { DeviceCenter.shared.reject();model.disconnect();panel.orderOut(nil); return false }
         return true
     }
 
@@ -95,7 +107,11 @@ import SwiftUI
             row.target=self
             return row
         }
-        if let device=model.device {
+        if DeviceCenter.shared.sharing {
+            _=add("停止共享这台 Mac",#selector(stopSharing))
+            menu.addItem(.separator())
+        }
+        if let device=model.device,model.stage != .setup {
             let name=model.connected ? "\(device.displayName) · 已连接" : device.displayName
             menu.addItem(withTitle:name,action:nil,keyEquivalent:"")
             menu.addItem(.separator())
@@ -127,6 +143,7 @@ import SwiftUI
     }
     @objc private func switchInput() { model.switchInput() }
     @objc private func disconnect() { model.disconnect();show() }
+    @objc private func stopSharing() { DeviceCenter.shared.setSharing(false) }
     @objc private func quit() { NSApp.terminate(nil) }
-    func applicationWillTerminate(_ notification:Notification) { model.disconnect() }
+    func applicationWillTerminate(_ notification:Notification) { model.disconnect();DeviceCenter.shared.stop() }
 }

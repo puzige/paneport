@@ -22,6 +22,7 @@ import Network
     var hidePanel: () -> Void = {}
     var changed: () -> Void = {}
     private let session = Session()
+    private var lookup: Task<Void, Never>?
     private var browser: Chrome?
     private var access: NWConnection?
     private var epoch = 0
@@ -36,7 +37,7 @@ import Network
     init() {
         if let data = UserDefaults.standard.data(forKey:profilesKey),
            let profiles = try? JSONDecoder().decode([Endpoint].self, from:data) {
-            devices = profiles.filter(\.valid)
+            devices = profiles.filter { $0.valid && $0.peerID == nil }
             device = devices.first
         }
         session.onStatus = { [weak self] text in self?.status = text }
@@ -119,6 +120,8 @@ import Network
     }
 
     func disconnect() {
+        lookup?.cancel()
+        lookup=nil
         access?.cancel()
         access = nil
         browser?.stop()
@@ -135,6 +138,25 @@ import Network
         notice = ""
         status = ""
         changed()
+    }
+
+    func browsePaired(_ mac:KnownMac) {
+        disconnect()
+        device=nil
+        status="正在验证设备身份…"
+        stage = .browsing
+        lookup=Task { [weak self] in
+            do {
+                let target=try await DeviceCenter.shared.resolve(mac)
+                guard let self,!Task.isCancelled else { return }
+                self.lookup=nil
+                self.browse(target)
+            } catch {
+                guard let self,!Task.isCancelled else { return }
+                self.lookup=nil
+                self.browseFailed((error as? PeerFailure ?? .transport).localizedDescription)
+            }
+        }
     }
 
     func browse(_ destination: Endpoint) {
@@ -168,14 +190,14 @@ import Network
                 }
                 ch.stop()
                 self.browser = nil
-                self.remember(destination)
+                if destination.peerID == nil { self.remember(destination) }
                 self.items = list
                 self.stage = .picker
                 self.startPreviews()
                 self.changed()
             }
         } catch {
-            browseFailed("无法启动窗口浏览，请检查本机 SSH。")
+            browseFailed((error as? PeerFailure)?.localizedDescription ?? "无法启动窗口浏览，请检查本机 SSH。")
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+16) { [weak self, weak ch] in
             guard let self, let ch, self.browser === ch else { return }
@@ -249,8 +271,12 @@ import Network
         Task { [weak self] in
             for item in pending {
                 guard self?.epoch == current, let number = item.number, let pid = item.pid else { return }
+                let pipe:LocalChannel?
+                if device.peerID != nil {
+                    pipe=try? DeviceCenter.shared.open(device,kind:"frame",number:number,pid:pid)
+                } else { pipe=nil }
                 let picture = await Task.detached(priority:.userInitiated) {
-                    Thumbnails.read(device, number:number, pid:pid)
+                    Thumbnails.read(device, number:number, pid:pid, direct:pipe)
                 }.value
                 guard let self, self.epoch == current else { return }
                 self.previews[item.id] = picture
@@ -278,7 +304,30 @@ import Network
         wantsOpen = true
         pendingApplication = mode == .application ? Set(chosen) : nil
         clearPreviews()
-        session.connect(host:device.host, user:device.user, password:secret)
+        if let id=device.peerID {
+            guard let mac=DeviceCenter.shared.devices.first(where: { $0.id == id }) else {
+                browseFailed(PeerFailure.trust.localizedDescription); return
+            }
+            status="正在确认远端地址…"
+            lookup=Task { [weak self] in
+                do {
+                    let target=try await DeviceCenter.shared.resolve(mac)
+                    guard let self,!Task.isCancelled else { return }
+                    self.lookup=nil
+                    guard target==device else {
+                        self.browseFailed("对方的地址或账户已更改，请重新浏览窗口。")
+                        return
+                    }
+                    self.session.connect(target,password:secret)
+                } catch {
+                    guard let self,!Task.isCancelled else { return }
+                    self.lookup=nil
+                    self.browseFailed((error as? PeerFailure ?? .transport).localizedDescription)
+                }
+            }
+        } else {
+            session.connect(device,password:secret)
+        }
     }
 
     private func receivedList(_ catalog: [Item]) {

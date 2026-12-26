@@ -65,13 +65,16 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
 
     init(endpoint: Endpoint) { self.endpoint = endpoint }
 
-    private var video: Process?
-    private var still: Process?
+    private var video: LocalChannel?
+    private var still: LocalChannel?
     private var idle: Task<Void, Never>?
     private var serial = 0
     private var lastVideo: TimeInterval = 0
 
-    private func launch(_ command: String) throws -> (Process, FileHandle) {
+    private func launch(_ command:String, kind:String, id:UInt32, pid:Int32) throws -> LocalChannel {
+        if endpoint.peerID != nil {
+            return try DeviceCenter.shared.open(endpoint,kind:kind,number:id,pid:pid)
+        }
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         p.arguments = endpoint.sshArguments + [command]
@@ -79,13 +82,13 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
         p.standardError = FileHandle.nullDevice
         p.standardOutput = pipe
         try p.run()
-        return (p, pipe.fileHandleForReading)
+        return LocalChannel(read:pipe.fileHandleForReading) { if p.isRunning { p.terminate() } }
     }
 
     func stop() {
         idle?.cancel(); idle = nil
         for p in [video, still] {
-            if let p, p.isRunning { p.terminate() }
+            p?.close()
         }
         video = nil
         still = nil
@@ -99,15 +102,16 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
             onFailure(); return
         }
         let root = "\"$HOME/Library/Application Support/LoomRetina\""
-        guard let (p, input) = try? launch("exec \(root)/stream \(id) \(pid)") else {
+        guard let p = try? launch("exec \(root)/stream \(id) \(pid)",kind:"stream",id:id,pid:pid) else {
             onFailure(); return
         }
+        let input=p.read
         video = p
         let mailbox = LatestPixel()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let decoder = AVCDecoder()
             defer {
-                try? input.close()
+                p.close()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.video === p else { return }
                     self.stop()
@@ -151,12 +155,13 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
             ./capture list | /usr/bin/python3 -c 'import sys,json; sys.exit(0 if any(int(r["id"])==\(id) and int(r["pid"])==\(pid) for r in json.load(sys.stdin)) else 1)' || exit 1
             exec ./capture frame \(id)
             """
-            guard let (p, input) = try? self.launch(command) else { return }
+            guard let p = try? self.launch(command,kind:"frame",id:id,pid:pid) else { return }
+            let input=p.read
             self.still = p
             let at = self.serial
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let pixel = try? readStill(input, width: width, height: height)
-                try? input.close()
+                p.close()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.still === p else { return }
                     self.still = nil

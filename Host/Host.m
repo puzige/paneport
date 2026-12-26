@@ -31,6 +31,66 @@ static NSData *snapshot(SCContentFilter *filter, SCStreamConfiguration *config) 
     return png;
 }
 
+static SCShareableContent *windowList(void) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block SCShareableContent *content = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *value, NSError *error) {
+            if (!error) content = value;
+            dispatch_semaphore_signal(done);
+        }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC))) return nil;
+    return content;
+}
+
+static BOOL chromeWindow(SCWindow *window) {
+    return window.windowLayer == 0 && window.isOnScreen && !CGRectIsEmpty(window.frame)
+        && [window.owningApplication.bundleIdentifier isEqualToString:@"com.google.Chrome"];
+}
+
+static SCStreamConfiguration *configuration(SCContentFilter *selected) {
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = llround(selected.contentRect.size.width * selected.pointPixelScale);
+    config.height = llround(selected.contentRect.size.height * selected.pointPixelScale);
+    if (!config.width || !config.height || config.width > 20000000/config.height) {
+        return nil;
+    }
+    config.captureResolution = SCCaptureResolutionBest;
+    config.ignoreShadowsSingleWindow = YES;
+    config.ignoreGlobalClipSingleWindow = YES;
+    config.includeChildWindows = NO;
+    config.showsCursor = NO;
+    return config;
+}
+
+#ifdef PANEPORT_EMBEDDED
+// Called on a worker thread, after HostService checked the authenticated peer's
+// scope. This private socketpair carries raw image bytes, with EOF on error.
+void paneportCapture(int fd, uint32_t number, int32_t pid, int video) {
+    @autoreleasepool {
+        if (!number || pid <= 0 || !CGPreflightScreenCaptureAccess()) return;
+        struct timeval timeout = {3, 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+        SCContentFilter *filter = nil;
+        for (SCWindow *window in windowList().windows) {
+            if (window.windowID == number && window.owningApplication.processID == pid &&
+                chromeWindow(window)) {
+                filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+                break;
+            }
+        }
+        if (!filter) return;
+        SCStreamConfiguration *config = configuration(filter);
+        if (!config) return;
+        if (video) {
+            sendVideo(fd, filter, config);
+        } else {
+            NSData *png = snapshot(filter, config);
+            if (png.length) writeAll(fd, png.bytes, png.length);
+        }
+    }
+}
+#else
 static void reply(int fd, NSData *data) {
     if (!data.length) {
         dprintf(fd, "ERR No frame or data available\n");
@@ -57,14 +117,8 @@ static void serve(int fd) {
     }
     BOOL list = !strcmp(line, "list");
     BOOL video = !strncmp(line, "stream ", 7);
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block SCShareableContent *content = nil;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
-        completionHandler:^(SCShareableContent *value, NSError *error) {
-            if (!error) content = value;
-            dispatch_semaphore_signal(done);
-        }];
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)) || !content) {
+    SCShareableContent *content = windowList();
+    if (!content) {
         dprintf(fd, "ERR Cannot enumerate windows\n");
         return;
     }
@@ -73,8 +127,7 @@ static void serve(int fd) {
     SCContentFilter *selected = nil;
     for (SCWindow *window in content.windows) {
         SCRunningApplication *app = window.owningApplication;
-        if (window.windowLayer != 0 || !window.isOnScreen || CGRectIsEmpty(window.frame)
-            || ![app.bundleIdentifier isEqualToString:@"com.google.Chrome"]) continue;
+        if (!chromeWindow(window)) continue;
         if (!list) {
             NSString *expected = video
                 ? [NSString stringWithFormat:@"stream %u %d", window.windowID, app.processID]
@@ -101,18 +154,11 @@ static void serve(int fd) {
         dprintf(fd, "ERR No matching Chrome window\n");
         return;
     }
-    SCStreamConfiguration *config = [SCStreamConfiguration new];
-    config.width = llround(selected.contentRect.size.width * selected.pointPixelScale);
-    config.height = llround(selected.contentRect.size.height * selected.pointPixelScale);
-    if (!config.width || !config.height || config.width > 20000000/config.height) {
+    SCStreamConfiguration *config = configuration(selected);
+    if (!config) {
         dprintf(fd, "ERR Unsupported native dimensions\n");
         return;
     }
-    config.captureResolution = SCCaptureResolutionBest;
-    config.ignoreShadowsSingleWindow = YES;
-    config.ignoreGlobalClipSingleWindow = YES;
-    config.includeChildWindows = NO;
-    config.showsCursor = NO;
     if (video) sendVideo(fd, selected, config);
     else reply(fd, snapshot(selected, config));
 }
@@ -179,3 +225,4 @@ int main(void) {
         return 0;
     }
 }
+#endif

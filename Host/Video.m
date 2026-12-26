@@ -170,9 +170,20 @@
 }
 @end
 
+static int startupStatus(int fd, const char *message) {
+#ifdef PANEPORT_EMBEDDED
+    // The embedded transport carries AVCC only. A failed start ends at EOF.
+    (void)fd;
+    (void)message;
+    return 0;
+#else
+    return dprintf(fd, "%s", message);
+#endif
+}
+
 void sendVideo(int fd, SCContentFilter *filter, SCStreamConfiguration *config) {
     if ((config.width | config.height) & 1) {
-        dprintf(fd, "ERR H.264 requires even dimensions\n");
+        startupStatus(fd, "ERR H.264 requires even dimensions\n");
         return;
     }
     config.minimumFrameInterval = CMTimeMake(1, 60);
@@ -184,7 +195,7 @@ void sendVideo(int fd, SCContentFilter *filter, SCStreamConfiguration *config) {
     live->height = config.height;
     if (![live prepare]) {
         [live finish];
-        dprintf(fd, "ERR Hardware H.264 encoder unavailable at this size\n");
+        startupStatus(fd, "ERR Hardware H.264 encoder unavailable at this size\n");
         return;
     }
 
@@ -192,7 +203,7 @@ void sendVideo(int fd, SCContentFilter *filter, SCStreamConfiguration *config) {
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:live];
     if (![stream addStreamOutput:live type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:NULL]) {
         [live finish];
-        dprintf(fd, "ERR ScreenCaptureKit output failed\n");
+        startupStatus(fd, "ERR ScreenCaptureKit output failed\n");
         return;
     }
     // Ensure the startup reply precedes the first frame, even on an idle desktop.
@@ -205,8 +216,8 @@ void sendVideo(int fd, SCContentFilter *filter, SCStreamConfiguration *config) {
     }];
     if (WAIT(done) || !started) {
         live.stopped = YES;
-        dprintf(fd, "ERR ScreenCaptureKit start failed\n");
-    } else if (dprintf(fd, "OK stream\n") < 0)
+        startupStatus(fd, "ERR ScreenCaptureKit start failed\n");
+    } else if (startupStatus(fd, "OK stream\n") < 0)
         live.stopped = YES;
     dispatch_resume(q);
 

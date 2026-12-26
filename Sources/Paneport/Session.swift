@@ -34,9 +34,8 @@ import rootshellVNC
     private var resizing: String?
     private var dropping: String?
 
-    func connect(host: String, user: String, password: String) {
+    func connect(_ destination: Endpoint, password: String) {
         disconnect()
-        let destination = Endpoint(host: host, user: user)
         guard destination.valid, !password.isEmpty else {
             onError?("请输入主机、用户名和密码。")
             return
@@ -248,14 +247,14 @@ import rootshellVNC
             deadline = .distantFuture
             let ch = Chrome(endpoint: endpoint)
             channel = ch
-            ch.onEnd = { [weak self] in self?.end("窗口连接已中断，请检查 SSH 后重试。") }
+            ch.onEnd = { [weak self] in self?.end("窗口连接已中断，请确认对方仍在共享后重试。") }
             do { try ch.start(); refresh() }
-            catch { end("无法启动窗口连接，请检查 SSH 配置。") }
+            catch { end("无法启动窗口连接，请重新选择设备。") }
             return
         }
         for mirror in mirrors { mirror.board.startIfNeeded() }
         if ch.busy {
-            if Date().timeIntervalSince(ch.sent) > 8 { end("窗口操作超时，请检查远端的 Chrome 自动化权限和 SSH 连接。") }
+            if Date().timeIntervalSince(ch.sent) > 8 { end("窗口操作超时，请检查远端 Chrome 的自动化权限及网络连接。") }
             return
         }
         if refreshRequested { refresh(); return }

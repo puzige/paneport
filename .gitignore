@@ -16,3 +16,7 @@ xcuserdata/
 *.cer
 .env*
 config.local.*
+
+*.der
+*.crt
+*.mobileconfig

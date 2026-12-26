@@ -19,16 +19,24 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_paneport._tcp</string>
+    </array>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>共享这台 Mac 时，Paneport 需要获取普通 Chrome 窗口列表，并按已配对设备的请求调整和切换窗口。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>向获准访问这台 Mac 的设备发送 Chrome 窗口的预览和画面。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Paneport 需要连接你选择的 Mac，以显示和操控远端窗口。</string>
+    <string>发现附近的 Mac，与选定的 Mac 配对并传输 Chrome 窗口。</string>
 </dict>
 </plist>

@@ -4,10 +4,14 @@ import Foundation
 struct Endpoint: Codable, Hashable, Identifiable {
     let host: String
     let user: String
+    let peerID: String?
+    let alias: String?
     var id: String { user + "@" + host }
-    var displayName: String { host.hasSuffix(".local") ? String(host.dropLast(6)) : host }
+    var displayName: String { alias ?? (host.hasSuffix(".local") ? String(host.dropLast(6)) : host) }
 
-    init(host: String, user: String) {
+    init(host: String, user: String, peerID: String? = nil, alias: String? = nil) {
+        self.peerID = peerID
+        self.alias = alias
         self.host = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.user = user.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -22,7 +26,7 @@ struct Endpoint: Codable, Hashable, Identifiable {
     }
 
     var sshArguments: [String] {
-        precondition(valid)
+        precondition(valid && peerID == nil)
         return ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                 "-oConnectTimeout=6", "-oConnectionAttempts=1", "-oServerAliveInterval=5",
                 "-oServerAliveCountMax=2", "-oClearAllForwardings=yes", "-oForwardAgent=no",

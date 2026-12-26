@@ -1,0 +1,230 @@
+import Foundation
+import Network
+
+/// Inert replacement for the Chrome and screen capture host. Only a valid
+/// control request yields a socket. The test owns the other end of each socket.
+@MainActor final class HostService {
+    static var opened = [String: LocalChannel]()
+    static var requests = 0
+    private var peers = Set<String>()
+
+    func open(peer: String, kind: String, number: UInt32, pid: Int32) throws -> LocalChannel {
+        Self.requests += 1
+        guard kind == "control", number == 0, pid == 0 else { throw PeerFailure.malformed }
+        revoke(peer: peer)
+        let (relay, test) = try LocalChannel.pair {}
+        Self.opened[peer] = test
+        peers.insert(peer)
+        return relay
+    }
+
+    func revoke(peer: String) {
+        if peers.remove(peer) != nil { Self.opened.removeValue(forKey: peer)?.close() }
+    }
+
+    func stop() {
+        for peer in peers { revoke(peer: peer) }
+    }
+}
+
+@main @MainActor struct DeviceTests {
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
+
+    static func wait(_ label: String, until ready: () throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(6)
+        while try !ready() {
+            if .now >= deadline { throw Failure("Timed out: " + label) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    static func denied(_ action: () async throws -> Void) async throws {
+        do { try await action() }
+        catch PeerFailure.trust { return }
+        throw Failure("Operation succeeded without mutual approval")
+    }
+
+    static func listen(_ server: DeviceCenter) async throws -> NWEndpoint.Port {
+        server.setSharing(true)
+        try await wait("loopback listener") { server.sharing && server.listeningPort != nil }
+        return server.listeningPort!
+    }
+
+    static func invite(_ client: DeviceCenter, _ server: DeviceCenter) async throws {
+        client.pair(address: "127.0.0.1")
+        try await wait("both pairing prompts") { client.pairing != nil && server.pairing != nil }
+        guard let a = client.pairing, let b = server.pairing, a.code == b.code, a.code.count == 6,
+              !a.incoming, b.incoming, !a.confirmed, !b.confirmed else {
+            throw Failure("Mismatched comparison codes or roles")
+        }
+    }
+
+    // Verify that the server, not just the client's UI, denies unpaired access.
+    static func checkUnpaired(_ identity: PeerIdentity, _ port: NWEndpoint.Port) async throws {
+        let link = PeerLink(NWConnection(host: "127.0.0.1", port: port, using: identity.parameters()))
+        defer { link.close() }
+        try await link.start()
+        try await link.send(PeerMessage(op: "control"))
+        try await denied { _ = try await link.receive() }
+    }
+
+    static func disconnectBeforeCommit(_ server: DeviceCenter, _ identity: PeerIdentity) async throws {
+        let port = try await listen(server)
+        defer { server.stop() }
+        let link = PeerLink(NWConnection(host: "127.0.0.1", port: port, using: identity.parameters()))
+        defer { link.close() }
+        try await link.start()
+        try await link.send(PeerMessage(op: "pair", name: "Test viewer"))
+        guard try await link.receive().op == "compare", server.pairing?.code == link.code else {
+            throw Failure("Missing comparison before commit")
+        }
+        try await link.send(PeerMessage(op: "confirm"))
+        server.confirm()
+        guard try await link.receive().op == "accepted", server.devices.isEmpty else {
+            throw Failure("Host granted access before commit")
+        }
+        try await checkUnpaired(identity, port)
+        link.close()
+        try await wait("cancel before commit") { server.pairing == nil }
+        guard server.devices.isEmpty else { throw Failure("Uncommitted approval survived disconnect") }
+    }
+
+    // Nonblocking reads let PeerLink's MainActor callbacks run during I/O.
+    // A nil expectation specifically requires EOF, not just a lack of bytes.
+    static func read(_ channel: LocalChannel, expecting expected: Data?) async throws {
+        var buffer = [UInt8](repeating: 0, count: 256)
+        var received = Data()
+        try await wait(expected == nil ? "control EOF" : "control bytes") {
+            let count = recv(channel.read.fileDescriptor, &buffer, buffer.count, MSG_DONTWAIT)
+            if count < 0 && (errno == EAGAIN || errno == EINTR) { return false }
+            if count == 0 && expected == nil { return true }
+            guard count > 0, let expected else { throw Failure("Unexpected control data or closure") }
+            received.append(contentsOf: buffer.prefix(count))
+            guard expected.starts(with: received) else { throw Failure("Corrupt control data") }
+            return received == expected
+        }
+    }
+
+    static func main() async throws {
+        signal(SIGPIPE, SIG_IGN)
+        let names = (0..<3).map { _ in "io.paneport.tests." + UUID().uuidString }
+        let stores = names.map { UserDefaults(suiteName: $0)! }
+        defer { for (name, store) in zip(names, stores) { store.removePersistentDomain(forName: name) } }
+        let host = try PeerIdentity.ephemeral()
+        let a = try PeerIdentity.ephemeral()
+        let b = try PeerIdentity.ephemeral()
+        func server() -> DeviceCenter {
+            DeviceCenter(defaults: stores[0], identity: host, port: .any, announce: false, captureAuthorized: { true })
+        }
+        func client(_ key: PeerIdentity, _ port: NWEndpoint.Port, _ store: Int) -> DeviceCenter {
+            DeviceCenter(defaults: stores[store], identity: key, port: port, announce: false, captureAuthorized: { true })
+        }
+
+        // Exercise both refusal directions and withdrawal of an already sent
+        // confirmation. A second network round trip lets the first message arrive.
+        enum Refusal: String, CaseIterable { case requester, host, withdraw }
+        for reason in Refusal.allCases {
+            let first = server()
+            defer { first.stop() }
+            let firstPort = try await listen(first)
+            let declining = client(b, firstPort, 2)
+            defer { declining.stop() }
+            try await invite(declining, first)
+            let confirming = reason == .requester ? first : declining
+            confirming.confirm()
+            try await checkUnpaired(b, firstPort)
+            guard confirming.pairing?.confirmed == true, first.devices.isEmpty, declining.devices.isEmpty else {
+                throw Failure("One-sided confirmation granted trust")
+            }
+            (reason == .host ? first : declining).reject()
+            try await wait("pairing refusal (\(reason.rawValue))") { declining.pairing == nil && first.pairing == nil }
+            guard first.devices.isEmpty, declining.devices.isEmpty, !first.busy, !declining.busy else {
+                throw Failure("Pairing refusal left a device or invitation")
+            }
+        }
+
+        try await disconnectBeforeCommit(server(), b)
+
+        // Recreate the listener on a fresh port to test restored state without
+        // weakening the production interval between incoming pairing requests.
+        let second = server()
+        defer { second.stop() }
+        let secondPort = try await listen(second)
+        let initiating = client(a, secondPort, 1)
+        defer { initiating.stop() }
+        try await invite(initiating, second)
+        initiating.confirm()
+        try await checkUnpaired(a, secondPort)
+        guard initiating.pairing?.confirmed == true, second.devices.isEmpty, initiating.devices.isEmpty,
+              HostService.requests == 0 else { throw Failure("One-sided client confirmation granted trust") }
+        second.confirm()
+        try await wait("mutual confirmation") { initiating.devices.count == 1 && second.devices.count == 1 }
+        let remote = initiating.devices[0], viewer = second.devices[0]
+        guard remote.id == host.fingerprint, remote.localID == a.fingerprint, remote.canBrowse,
+              !remote.canConnectHere, viewer.id == a.fingerprint, viewer.localID == host.fingerprint,
+              !viewer.canBrowse, viewer.canConnectHere else { throw Failure("Incorrect pairing roles") }
+        try await denied { _ = try await second.resolve(viewer) }
+        initiating.stop()
+        second.stop()
+
+        let sharing = server()
+        defer { sharing.stop() }
+        let port = try await listen(sharing)
+        let viewerA = client(a, port, 1)
+        let viewerB = client(b, port, 2)
+        defer { viewerA.stop(); viewerB.stop() }
+        guard sharing.devices == [viewer], viewerA.devices == [remote], viewerB.devices.isEmpty else {
+            throw Failure("Stored pairings did not survive a restart")
+        }
+        let wrongIdentity = client(b, port, 1)
+        defer { wrongIdentity.stop() }
+        try await denied { _ = try await wrongIdentity.resolve(remote) }
+        let replacement = DeviceCenter(defaults: stores[0], identity: b, port: .any, announce: false, captureAuthorized: { true })
+        defer { replacement.stop() }
+        let rerouted = client(a, try await listen(replacement), 1)
+        defer { rerouted.stop() }
+        try await denied { _ = try await rerouted.resolve(remote) }
+        let endpoint = try await viewerA.resolve(remote)
+        guard endpoint.host == "127.0.0.1", endpoint.peerID == host.fingerprint, endpoint.valid else {
+            throw Failure("Resolved the wrong endpoint")
+        }
+        try await invite(viewerB, sharing)
+        sharing.confirm()
+        viewerB.confirm()
+        try await wait("second viewer") { viewerB.devices.count == 1 && sharing.devices.count == 2 }
+
+        let invalid = try viewerA.open(endpoint, kind: "control", number: 1)
+        defer { invalid.close() }
+        try await read(invalid, expecting: nil)
+        guard HostService.requests == 1, HostService.opened.isEmpty else { throw Failure("Invalid control accepted") }
+        let local = try viewerA.open(endpoint, kind: "control")
+        defer { local.close() }
+        try await wait("host control socket") { HostService.opened[a.fingerprint] != nil }
+        let other = HostService.opened[a.fingerprint]!
+        let request = Data("list\n".utf8), reply = Data("窗口 1\n".utf8)
+        try local.write!.write(contentsOf: request)
+        try await read(other, expecting: request)
+        try other.write!.write(contentsOf: reply)
+        try await read(local, expecting: reply)
+
+        var removed: String?
+        sharing.onRemoval = { removed = $0 }
+        sharing.forget(viewer)
+        try await read(local, expecting: nil)
+        guard removed == a.fingerprint, HostService.opened.isEmpty,
+              server().devices.map(\.id) == [b.fingerprint] else { throw Failure("Revocation not persisted") }
+        try await denied { _ = try await viewerA.resolve(remote) }
+        try await checkUnpaired(a, port)
+        let stale = try viewerA.open(endpoint, kind: "control")
+        defer { stale.close() }
+        try await read(stale, expecting: nil)
+        guard HostService.requests == 2 else { throw Failure("Revoked peer reached the host") }
+        _ = try await viewerB.resolve(viewerB.devices[0])
+        viewerA.forget(remote)
+        try await denied { _ = try viewerA.open(endpoint, kind: "control") }
+        print("Pairing, refusal, saved permissions, control relay and selective revocation passed")
+    }
+}

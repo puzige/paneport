@@ -2,10 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
-swiftc -parse-as-library Sources/Paneport/{Endpoint,Chrome,RemoteKeys}.swift Tests/Basic.swift -o .build/basic-tests
+swiftc -parse-as-library Sources/Paneport/{Endpoint,Catalog,RemoteKeys}.swift Tests/Basic.swift -o .build/basic-tests
 .build/basic-tests
 node --check Resources/Chrome.js
 node Tests/Controller.js
+swiftc -parse-as-library Sources/Paneport/PeerIdentity.swift Tests/Identity.swift -o .build/identity-tests
+.build/identity-tests
+swiftc -parse-as-library Sources/Paneport/{DeviceCenter,Endpoint,PeerIdentity,PeerLink}.swift Tests/Devices.swift -o .build/device-tests
+.build/device-tests
+bash Tests/HostService.sh
 bash Host/build.sh
 if [[ -d .build/Paneport.app ]]; then
     codesign --verify --deep --strict .build/Paneport.app
