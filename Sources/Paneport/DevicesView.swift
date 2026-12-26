@@ -178,8 +178,11 @@ struct DevicesView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "info.circle.fill").foregroundStyle(.tint)
                 Text(message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if center.needsNetworkPermission {
-                    settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开本地网络设置")
+                if center.needsNetworkPermission || message == PeerFailure.localNetwork.localizedDescription {
+                    if center.busy {
+                        Button("取消连接") { center.reject() }
+                    }
+                    settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开隐私与安全性，检查本地网络")
                 }
                 Spacer(minLength: 0)
                 Button {
@@ -233,12 +236,12 @@ struct DevicesView: View {
         if center.nearby.isEmpty {
             empty(symbol: "dot.radiowaves.left.and.right",
                   title: center.scanning ? "暂未发现新的 Mac" : "无法查找附近的 Mac") {
-                Text("请确认两台 Mac 在同一局域网，并在另一台 Mac 的 Paneport 中开启“共享这台 Mac”。")
+                Text("请在两端的“隐私与安全性 → 本地网络”中允许 Paneport，并在同一局域网的另一台 Mac 上开启“共享这台 Mac”。")
                     .font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).frame(maxWidth: 305)
                 HStack(spacing: 10) {
-                    if !center.scanning {
-                        settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开本地网络设置")
+                    if !center.needsNetworkPermission {
+                        settingsButton("com.apple.preference.security?Privacy_LocalNetwork", label: "打开隐私与安全性，检查本地网络")
                     }
                     Button("重新查找") { center.discover() }.buttonStyle(PrimaryAction()).keyboardShortcut("r")
                 }
@@ -354,7 +357,7 @@ struct DevicesView: View {
                 center.message = "请手动打开“系统设置”，找到对应的共享或隐私选项。"
                 return
             }
-        } label: { Label("系统设置", systemImage: "arrow.up.right") }
+        } label: { Label(pane.contains("LocalNetwork") ? "隐私与安全性" : "系统设置", systemImage: "arrow.up.right") }
             .accessibilityLabel(label).help(label)
     }
 

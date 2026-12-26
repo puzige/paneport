@@ -5,7 +5,7 @@ import SwiftUI
     static let shared = Paneport()
     static func main() {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         app.delegate = shared
         app.run()
     }
@@ -58,7 +58,10 @@ import SwiftUI
         panel.center()
         panel.setFrameAutosaveName("PickerPanel")
         model.showPanel = { [weak self] in self?.show() }
-        model.hidePanel = { [weak self] in self?.panel.orderOut(nil) }
+        model.hidePanel = { [weak self] in
+            self?.panel.orderOut(nil)
+            NSApp.setActivationPolicy(.accessory)
+        }
         model.changed = { [weak self] in
             guard let self else { return }
             self.statusItem.button?.toolTip = self.model.connected ? "Paneport · 已连接" : "Paneport"
@@ -75,11 +78,19 @@ import SwiftUI
             self.model.device=nil
         }
         show()
-        center.discover()
+        // Launch Services can activate before the panel is created. Start once
+        // the window is ready even if no further activation event arrives.
+        DispatchQueue.main.async { center.discover() }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === panel { DeviceCenter.shared.reject();model.disconnect();panel.orderOut(nil); return false }
+        if sender === panel {
+            DeviceCenter.shared.reject()
+            model.disconnect()
+            panel.orderOut(nil)
+            NSApp.setActivationPolicy(.accessory)
+            return false
+        }
         return true
     }
 
@@ -90,6 +101,7 @@ import SwiftUI
     }
 
     @objc func show() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         NSApp.activate(ignoringOtherApps:true)
         if panel.isMiniaturized { panel.deminiaturize(nil) }
         panel.makeKeyAndOrderFront(nil)

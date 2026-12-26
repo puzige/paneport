@@ -56,6 +56,7 @@ struct PairingPrompt {
     private let host = HostService()
     private var waiting: PeerLink?
     private var pendingInvitation = false
+    private weak var pendingLink: PeerLink?
     private var clientConfirmed = false
     private var nextPrompt = Date.distantPast
     var listeningPort: NWEndpoint.Port? { listener?.port }
@@ -142,7 +143,9 @@ struct PairingPrompt {
         }
     }
 
-    var needsNetworkPermission: Bool { message == Self.discoveryError }
+    var needsNetworkPermission: Bool {
+        message == Self.discoveryError || message == PeerFailure.localNetwork.localizedDescription
+    }
 
     func isOnline(_ mac: KnownMac) -> Bool { services[mac.id] != nil }
     private func syncNearby() {
@@ -393,7 +396,14 @@ struct PairingPrompt {
                 guard pendingInvitation else { return }
                 let link = outbound(endpoint, key)
                 current = link
+                pendingLink = link
+                link.awaitingPermission = { [weak self] in
+                    self?.message = PeerFailure.localNetwork.localizedDescription
+                }
                 try await link.start()
+                link.awaitingPermission = nil
+                pendingLink = nil
+                message = ""
                 guard link.peerID != key.fingerprint, expected == nil || link.peerID == expected else {
                     throw PeerFailure.trust
                 }
@@ -455,6 +465,11 @@ struct PairingPrompt {
     }
 
     func reject() {
+        if let link = pendingLink {
+            pendingLink = nil
+            link.close()
+            return
+        }
         guard let link = waiting else { return }
         resetPairing()
         Task {

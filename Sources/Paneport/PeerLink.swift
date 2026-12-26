@@ -52,9 +52,10 @@ final class LocalChannel: @unchecked Sendable {
 }
 
 enum PeerFailure: LocalizedError {
-    case transport, trust, busy, declined, timeout, identity, permission, malformed
+    case transport, trust, busy, declined, timeout, identity, permission, malformed, localNetwork
     var errorDescription: String? {
         switch self {
+        case .localNetwork: return "请在这台 Mac 的“隐私与安全性 → 本地网络”中允许 Paneport。"
         case .transport: return "无法连接这台 Mac。请检查本地网络权限和对方的共享开关。"
         case .trust: return "设备身份已更改或访问权限已撤销。请核对设备后重新配对。"
         case .busy: return "对方正在使用 Paneport，请稍后再试。"
@@ -87,6 +88,7 @@ struct PeerMessage: Codable {
     private(set) var code = ""
     private(set) var closed = false
     var finished: (() -> Void)?
+    var awaitingPermission: (() -> Void)?
     var deadlineError: PeerFailure = .transport
     private var starting: CheckedContinuation<Void, Error>?
     private var channel: LocalChannel?
@@ -110,7 +112,7 @@ struct PeerMessage: Codable {
         timer?.cancel()
         timer = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) } catch { return }
-            self?.deadlineError = .timeout
+            if self?.deadlineError != .localNetwork { self?.deadlineError = .timeout }
             self?.close()
         }
     }
@@ -132,6 +134,7 @@ struct PeerMessage: Codable {
         switch state {
         case .ready:
             guard let starting else { return }
+            deadlineError = .transport
             guard let peer = PeerIdentity.peer(connection) else {
                 close()
                 return
@@ -142,7 +145,16 @@ struct PeerMessage: Codable {
             starting.resume()
         case .failed, .cancelled: close()
         case .waiting:
-            if connection.currentPath?.unsatisfiedReason == .localNetworkDenied { close() }
+            // The first local access may enter .waiting while macOS is still
+            // showing the consent prompt. Keep this exact operation alive.
+            if connection.currentPath?.unsatisfiedReason == .localNetworkDenied,
+                deadlineError != .localNetwork {
+                deadlineError = .localNetwork
+                if let awaitingPermission {
+                    arm(45)
+                    awaitingPermission()
+                }
+            }
         default: break
         }
     }
