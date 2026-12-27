@@ -18,7 +18,8 @@ extension NativeTrial {
         return url.isEmpty || url.lowercased() == "untitled:" + name
     }
 
-    private static func markerPoint(_ field: AXUIElement, in bounds: CGRect, length: Int) -> CGPoint? {
+    private static func markerPoint(_ field: AXUIElement, in bounds: CGRect,
+                                    process: AXUIElement, length: Int) -> CGPoint? {
         // A click into blank space after a short query would leave the caret
         // at the end. Pick a position within the text with an AX round trip.
         var span = CFRange(location: 1, length: 1)
@@ -43,7 +44,10 @@ extension NativeTrial {
                                                            param, &value) == .success,
                   let v = value, CFGetTypeID(v) == AXValueGetTypeID() else { continue }
             var r = CFRange()
-            if AXValueGetValue(v as! AXValue, .cfRange, &r), (0..<length).contains(r.location) { return p }
+            var hit: AXUIElement?
+            if AXValueGetValue(v as! AXValue, .cfRange, &r), (0..<length).contains(r.location),
+               AXUIElementCopyElementAtPosition(process,Float(p.x),Float(p.y),&hit) == .success,
+               let hit, CFEqual(hit,field) { return p }
         }
         return nil
     }
@@ -97,6 +101,8 @@ extension NativeTrial {
             print("no exact field geometry"); return false
         }
         let standard = get(w,"AXSubrole") as? String == "AXStandardWindow"
+        let searchDialog = target == .feishu && get(w,"AXSubrole") as? String == "AXDialog"
+            && get(w,"AXModal") as? Bool == false && get(w,"AXFullScreen") as? Bool == false
         let keyWindow = node(process,"AXFocusedWindow").map { CFEqual($0,w) } == true
         let scratch = TrialTarget.scratchName(get(w,"AXTitle") as? String ?? "")
         print("standard",standard,"key window",keyWindow,"untitled",scratch != nil,
@@ -114,7 +120,11 @@ extension NativeTrial {
                   get(field,"AXSubrole") as? String != "AXSecureTextField",
                   get(field,"AXProtectedContent") as? Bool != true,
                   let role = get(field,"AXRole") as? String else { return false }
-            if target == .feishu { return ["AXTextArea","AXTextField","AXSearchField","AXComboBox"].contains(role) }
+            if target == .feishu {
+                return searchDialog && get(w,"AXSubrole") as? String == "AXDialog" &&
+                    get(w,"AXModal") as? Bool == false && get(w,"AXFullScreen") as? Bool == false &&
+                    ["AXTextArea","AXTextField","AXSearchField","AXComboBox"].contains(role)
+            }
             guard target == .ide, role == "AXTextArea", let scratch,
                   TrialTarget.scratchName(get(w,"AXTitle") as? String ?? "") == scratch,
                   matchesDocument(w,scratch), matchesDocument(field,scratch) else { return false }
@@ -132,12 +142,12 @@ extension NativeTrial {
             guard let r = range(field,"AXSelectedTextRange") else { return false }
             return r.location == start && r.length == length
         }
-        guard standard, keyWindow, bound() else { print("no safe field binding"); return false }
+        guard standard || searchDialog, keyWindow, bound() else { print("no safe field binding"); return false }
         let length = marker.utf16.count
         guard get(field,"AXNumberOfCharacters") as? Int == length,
               let value = get(field,"AXValue") as? String, target.markerMatches(value,count:length),
               selection(length,0) else { print("marker or end caret missing"); return false }
-        guard let point = markerPoint(field,in:bounds,length:length) else {
+        guard let point = markerPoint(field,in:bounds,process:process,length:length) else {
             print("no verifiable caret point"); return false
         }
         var hit: AXUIElement?

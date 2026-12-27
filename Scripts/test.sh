@@ -11,7 +11,7 @@ swiftc -parse-as-library -D DESKTOP_GEOMETRY_TESTS Sources/Paneport/DesktopView.
 bash Tests/SessionModes.sh
 swiftc -parse-as-library Tests/NativeBackground/{TrialTarget,TrialTargetTests}.swift -o .build/trial-target-tests
 .build/trial-target-tests
-swiftc -typecheck -parse-as-library Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,LocalRecords,PeerIdentity,PeerLink,WindowInventory,NativeWindows,HostService,DirectInput}.swift \
+swiftc -typecheck -parse-as-library -D PANEPORT_WINDOW_TRIAL Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,LocalRecords,PeerIdentity,PeerLink,WindowInventory,NativeWindows,HostService,DirectInput}.swift \
     Tests/NativeBackground/{TrialTarget,TrialMarker,Trial}.swift
 # Check the real-window harness without opening Chrome or requesting permissions.
 swiftc -typecheck -parse-as-library -D HYBRID_TRIAL Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,DirectInput}.swift \

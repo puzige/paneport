@@ -63,6 +63,18 @@ import ApplicationServices
         return matches(window, state)
     }
 
+    private func eligibleRole(_ window: AXUIElement) -> Bool {
+        let role = attribute(window, kAXSubroleAttribute as CFString) as? String
+#if PANEPORT_WINDOW_TRIAL
+        // Only the local, marker-bound diagnostic may probe an explicitly
+        // identified nonmodal dialog. Peers cannot request this capability.
+        if editorConstraint != nil && role == kAXDialogSubrole {
+            return attribute(window,kAXModalAttribute as CFString) as? Bool == false
+        }
+#endif
+        return role == kAXStandardWindowSubrole
+    }
+
     private func matches(_ window: AXUIElement, _ state: RemoteWindow) -> Bool {
         if state.nativeInput == true {
 #if HYBRID_TRIAL
@@ -71,7 +83,7 @@ import ApplicationServices
             var pid: pid_t = 0
             guard AXUIElementGetPid(window, &pid) == .success, pid == state.pid,
                   WindowInventory.number(of: window) == state.number,
-                  attribute(window, kAXSubroleAttribute as CFString) as? String == kAXStandardWindowSubrole,
+                  eligibleRole(window),
                   attribute(window, kAXModalAttribute as CFString) as? Bool != true,
                   attribute(window, "AXFullScreen" as CFString) as? Bool != true,
                   (attribute(window, "AXSheets" as CFString) as? [AXUIElement] ?? []).isEmpty
@@ -211,9 +223,9 @@ import ApplicationServices
         }
         guard result == .success, let current, CFGetTypeID(current) == AXUIElementGetTypeID() else { return false }
         let focused = current as! AXUIElement
-        guard
-              attribute(focused, kAXSubroleAttribute as CFString) as? String == kAXStandardWindowSubrole,
+        guard eligibleRole(focused),
               attribute(focused, kAXModalAttribute as CFString) as? Bool != true else { return false }
+        if editorConstraint != nil { return CFEqual(focused,target) }
         return !app.isActive || CFEqual(focused, target)
 #endif
     }
