@@ -20,6 +20,7 @@ let scroll = NSTextView.scrollableTextView()
 let editor = scroll.documentView as! NSTextView
 editor.isEditable = true
 editor.isRichText = false
+editor.font = .systemFont(ofSize: 22)
 editor.string = ""
 scroll.frame = window.contentView!.bounds
 window.contentView = scroll

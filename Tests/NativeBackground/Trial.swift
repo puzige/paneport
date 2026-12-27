@@ -8,9 +8,6 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
 }
 
 @main @MainActor struct NativeTrial {
-    static let lark = "com.electron.lark"
-    static let ide = "com.google.antigravity"
-
     static func get(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success else { return nil }
@@ -37,36 +34,36 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         guard let window = node(field, "AXWindow") else { return false }
         return CFEqual(window, w)
     }
-    static func scratch(_ w: AXUIElement) -> Bool {
-        let label = (get(w, "AXTitle") as? String ?? "").lowercased()
-        return ["untitled-", "未命名-", "无标题-"].contains { label.hasPrefix($0) } &&
-            (get(w, "AXDocument") as? String ?? "").isEmpty
-    }
-    static func candidate(_ field: AXUIElement, _ w: AXUIElement, _ bundle: String) -> Bool {
-        guard belongs(field, w), let role = get(field, "AXRole") as? String,
-              get(field, "AXSubrole") as? String != "AXSecureTextField",
-              get(field, "AXEnabled") as? Bool != false else { return false }
-        let hints = ["AXPlaceholderValue","AXTitle","AXDescription"].compactMap {
-            (get(field, $0) as? String)?.lowercased()
-        }
-        if bundle == lark {
-            return ["AXTextField", "AXSearchField", "AXComboBox"].contains(role) &&
-                (get(field, "AXSubrole") as? String == "AXSearchField" ||
-                 hints.contains { $0 == "搜索" || $0 == "search" || $0.hasPrefix("搜索 ") || $0.hasPrefix("search ") })
-        }
-        return bundle == ide && scratch(w) && role == "AXTextArea" &&
-            hints.contains { $0.contains("editor content") || $0.contains("编辑器内容") }
+    static func document(_ e: AXUIElement) -> String? {
+        guard let v = get(e, "AXDocument") else { return nil }
+        if let uri = v as? URL { return uri.absoluteString }
+        return v as? String ?? "unknown"
     }
 
-    static func inspect(_ bundle: String, exercise: Bool) {
+    static func candidate(_ field: AXUIElement, _ w: AXUIElement, _ target: TrialTarget) -> Bool {
+        guard belongs(field, w), let role = get(field, "AXRole") as? String,
+              get(field, "AXSubrole") as? String != "AXSecureTextField",
+              get(field, "AXProtectedContent") as? Bool != true,
+              get(field, "AXEnabled") as? Bool == true else { return false }
+        let hints = ["AXPlaceholderValue","AXTitle","AXDescription"].compactMap { get(field,$0) as? String }
+        return target.matches(role:role, subrole:get(field,"AXSubrole") as? String, hints:hints,
+                              windowTitle:target == .feishu ? "" : get(w,"AXTitle") as? String ?? "",
+                              windowDocument:target == .feishu ? nil : document(w),
+                              fieldDocument:target == .feishu ? nil : document(field))
+    }
+
+    @discardableResult
+    static func inspect(_ target: TrialTarget, exercise: Bool) -> Bool {
+        let bundle = target.rawValue
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard apps.count == 1, let app = apps.first, !app.isHidden, !app.isTerminated else {
-            print("not available"); return
+            print(target.label, "not available"); return false
         }
         let p = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(p, 0.12)
         let windows = get(p, "AXWindows") as? [AXUIElement] ?? []
-        print(bundle == lark ? "Feishu" : "Antigravity", "windows", windows.count, "background", !app.isActive)
+        print(target.label, "windows", windows.count, "background", !app.isActive)
+        var truncated = false
         var candidates = [(AXUIElement, AXUIElement)]()
         for w in windows where get(w, "AXSubrole") as? String == "AXStandardWindow" {
             var fields = 0, areas = 0, scrolls = 0, matches = 0, seen = 0
@@ -79,38 +76,41 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
                 if role == "AXScrollArea" { scrolls += 1 }
                 if ["AXTextField","AXSearchField","AXComboBox","AXTextArea"].contains(role) {
                     if role == "AXTextArea" { areas += 1 } else { fields += 1 }
-                    if candidate(n, w, bundle), !candidates.contains(where: { CFEqual($0.1,n) }) {
+                    if candidate(n, w, target), !candidates.contains(where: { CFEqual($0.1,n) }) {
                         matches += 1
                         candidates.append((w,n))
                     }
                 }
-                if queue.count < 1200, !["AXStaticText","AXImage","AXTextArea","AXLink"].contains(role),
+                if !["AXStaticText","AXImage","AXTextArea","AXLink"].contains(role),
                    let children = get(n,"AXChildren") as? [AXUIElement] {
+                    if children.count > 1200 - queue.count { truncated = true }
                     queue += children.prefix(1200 - queue.count)
                 }
             }
-            print("exact", WindowInventory.number(of: w) != nil, "scratch", bundle == ide && scratch(w),
+            if seen < queue.count { truncated = true }
+            let untitled = target != .feishu && TrialTarget.scratchName(get(w,"AXTitle") as? String ?? "") != nil
+            print("exact", WindowInventory.number(of: w) != nil, "untitled", untitled,
                   "fields", fields, "areas", areas, "scrollAreas", scrolls, "candidates", matches)
         }
-        guard exercise, candidates.count == 1, let (w, field) = candidates.first,
-              let number = WindowInventory.number(of: w), let frame = rect(w),
+        if truncated { print("incomplete scan") }
+        guard exercise, !truncated, candidates.count == 1, let (w, field) = candidates.first,
+              let number = WindowInventory.number(of: w), let frame = rect(w), WindowInventory.supportedSize(frame),
               let fieldFrame = rect(field), frame.contains(fieldFrame), fieldFrame.width >= 8, fieldFrame.height >= 8,
-              candidate(field, w, bundle), get(field,"AXValue") as? String == "",
+              candidate(field, w, target), get(field,"AXValue") as? String == "",
               let front = NSWorkspace.shared.frontmostApplication, front != app, !app.isActive,
               let token = WindowInventory.instance(pid: app.processIdentifier) else {
-            if exercise { print("no unique empty test editor, stopped") }; return
+            if exercise { print("no unique empty test editor, stopped") }; return false
         }
         let pid = app.processIdentifier
         let box = RemoteBox(x:Int(frame.minX), y:Int(frame.minY), width:Int(frame.width), height:Int(frame.height))
         let state = RemoteWindow(id:NativeWindows.identifier(pid,number), box:box, clear:false,focus:false,
             active:false,keyboard:false,popups:[],blocked:[],number:number,pid:pid,bundleID:bundle,instance:token,nativeInput:true)
         let x = Int(fieldFrame.midX - frame.minX), y = Int(fieldFrame.midY - frame.minY)
-        let sink = DirectInput()
         var switched = false
         let observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main
         ) { _ in MainActor.assumeIsolated { switched = true } }
-        defer { NSWorkspace.shared.notificationCenter.removeObserver(observer); sink.reset() }
+        defer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         func stable() -> Bool {
             !switched && NSWorkspace.shared.frontmostApplication == front && !app.isActive && !app.isTerminated &&
                 WindowInventory.number(of:w) == number && rect(w) == frame && belongs(field,w)
@@ -119,34 +119,45 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
             stable() && node(p,"AXFocusedUIElement").map { CFEqual($0, field) } == true &&
                 node(p,"AXFocusedWindow").map { CFEqual($0,w) } == true
         }
+        var expectedText = ""
+        func matchesText(_ value: String) -> Bool {
+            get(field,"AXNumberOfCharacters") as? Int == value.utf16.count && get(field,"AXValue") as? String == value
+        }
+        let sink = DirectInput(editorConstraint: { hit in
+            CFEqual(hit, field) && editorReady() && rect(field) == fieldFrame &&
+                candidate(field,w,target) && matchesText(expectedText)
+        })
+        defer { sink.reset() }
         func send(_ fields: [String:Any]) -> Bool {
             var cmd = fields
             cmd["op"] = "input"; cmd["id"] = state.id; cmd["number"] = state.number
             cmd["box"] = ["x":box.x,"y":box.y,"width":box.width,"height":box.height]
-            guard stable(), let request = try? HostInputRequest(cmd, for:state) else { return false }
+            guard editorReady(), let request = try? HostInputRequest(cmd, for:state) else { return false }
             if let reason = sink.send(request,to:state) { print("refused", reason); return false }
             RunLoop.main.run(until: Date().addingTimeInterval(0.25))
             return stable()
         }
-        guard stable(), rect(field) == fieldFrame, candidate(field,w,bundle), get(field,"AXValue") as? String == "",
+        guard editorReady(), rect(field) == fieldFrame, candidate(field,w,target), matchesText(""),
+              let start = range(field,"AXSelectedTextRange"), start.location == 0, start.length == 0,
               send(["kind":"click","x":x,"y":y,"button":0,"count":1,"mods":0]), editorReady(),
-              get(field,"AXValue") as? String == "" else { print("click unconfirmed"); return }
-        print("click focus confirmed")
+              matchesText("") else { print("caret unconfirmed"); return false }
+        print("empty caret verified")
         let text = "窗口验证"
-        guard send(["kind":"text","text":text]), editorReady(), get(field,"AXValue") as? String == text
-        else { print("text unconfirmed"); return }
+        guard send(["kind":"text","text":text]), editorReady(), matchesText(text)
+        else { print("text unconfirmed"); return false }
+        expectedText = text
         print("text matched")
-        guard send(["kind":"key","code":0,"mods":8]), editorReady(), get(field,"AXValue") as? String == text,
+        guard send(["kind":"key","code":0,"mods":8]), editorReady(), matchesText(text),
               let selected = range(field,"AXSelectedTextRange"), selected.location == 0,
-              selected.length == text.utf16.count else { print("selection unconfirmed"); return }
+              selected.length == text.utf16.count else { print("selection unconfirmed"); return false }
         print("select all matched")
-        guard editorReady(), get(field,"AXValue") as? String == text,
-              send(["kind":"key","code":51,"mods":0]), editorReady(), get(field,"AXValue") as? String == ""
-        else { print("clear unconfirmed"); return }
+        guard editorReady(), matchesText(text),
+              send(["kind":"key","code":51,"mods":0]), editorReady(), matchesText("")
+        else { print("clear unconfirmed"); return false }
         print("empty restored")
         // An empty field cannot prove scrolling. A wheel event here may
         // instead change an unrelated parent list.
-        print("foreground stable",stable())
+        return stable()
     }
 
     static func main() {
@@ -157,12 +168,13 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
             return
         }
-        guard DirectInput.authorized else { print("missing accessibility"); return }
-        switch op {
-        case "inspect": inspect(lark, exercise:false); inspect(ide, exercise:false)
-        case "search": inspect(lark, exercise:true)
-        case "scratch": inspect(ide, exercise:true)
-        default: break
+        guard DirectInput.authorized else { print("missing accessibility"); exit(2) }
+        if op == "inspect" {
+            for target in TrialTarget.allCases { inspect(target, exercise:false) }
+            return
         }
+        let actions: [String:TrialTarget] = ["search":.feishu,"scratch":.antigravity,"ide-scratch":.ide]
+        guard let target = actions[op], inspect(target, exercise:true) else { exit(3) }
+        print("foreground stable")
     }
 }

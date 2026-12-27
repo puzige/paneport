@@ -63,7 +63,7 @@ private struct Failure: Error, CustomStringConvertible {
         let state = RemoteWindow(id: NativeWindows.identifier(pid, number), box: box, clear: false, focus: false,
                                  active: false, keyboard: false, popups: [], blocked: [], number: number, pid: pid,
                                  bundleID: id, instance: instance, nativeInput: true)
-        let input = DirectInput()
+        var input = DirectInput()
         defer { input.reset() }
 
         func validate() throws {
@@ -96,8 +96,29 @@ private struct Failure: Error, CustomStringConvertible {
             try expect(expected)
         }
         try expect("empty")
-        try send(["kind":"click", "x":102, "y":91, "button":0, "count":1, "mods":0], expecting:"empty")
+        // A test target may be covered by another editable control. A
+        // different resolved field must not be touched, even within this PID.
+        let otherElement = AXUIElementCreateApplication(pid)
+        input = DirectInput(editorConstraint: { CFEqual($0, otherElement) })
+        let click: [String:Any] = ["kind":"click", "x":102, "y":91, "button":0, "count":1, "mods":0]
+        try send(click, expecting:"empty", refusal:"unsupported")
+        try send(["kind":"text", "text":"取消"], expecting:"empty", refusal:"focus")
+        var approved: AXUIElement?
+        input = DirectInput(editorConstraint: { element in
+            if let approved { return CFEqual(approved, element) }
+            approved = element
+            return true
+        })
+        try send(click, expecting:"empty")
+        approved = otherElement
+        try send(["kind":"text", "text":"取消"], expecting:"empty", refusal:"focus")
+        input.reset()
+        input = DirectInput()
+        try send(click, expecting:"empty")
         try send(["kind":"text", "text":"中文测试"], expecting:"inserted")
+        // The initial empty-field click cannot demonstrate caret movement.
+        // Verify the next hit moves it from the end back to the first glyph.
+        try send(["kind":"click", "x":6, "y":34, "button":0, "count":1, "mods":0], expecting:"moved")
         try send(["kind":"key", "code":0, "mods":8], expecting:"selected")
         try send(["kind":"key", "code":51, "mods":0], expecting:"empty")
         try send(["kind":"text", "text":"中文测试"], expecting:"inserted")

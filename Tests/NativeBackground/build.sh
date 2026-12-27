@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 app=".build/Paneport Window Trial.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -parse-as-library Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,LocalRecords,PeerIdentity,PeerLink,WindowInventory,NativeWindows,HostService,DirectInput}.swift Tests/NativeBackground/Trial.swift -o "$app/Contents/MacOS/Trial"
+swiftc -parse-as-library Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,LocalRecords,PeerIdentity,PeerLink,WindowInventory,NativeWindows,HostService,DirectInput}.swift Tests/NativeBackground/{TrialTarget,Trial}.swift -o "$app/Contents/MacOS/Trial"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

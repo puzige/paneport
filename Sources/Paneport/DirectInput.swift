@@ -15,6 +15,13 @@ import ApplicationServices
     private var front: NSRunningApplication?
     private var browser: NSRunningApplication?
     private var observed: NSObjectProtocol?
+    // A caller that already identified an editable control can narrow this
+    // sink to that control. Never accept a different field at the same point.
+    private let editorConstraint: ((AXUIElement) -> Bool)?
+
+    init(editorConstraint: ((AXUIElement) -> Bool)? = nil) {
+        self.editorConstraint = editorConstraint
+    }
 
     func reset() {
         hoverCursor = nil
@@ -263,7 +270,8 @@ import ApplicationServices
               attribute(field, kAXSubroleAttribute as CFString) as? String != "AXSecureTextField",
               attribute(field, "AXProtectedContent" as CFString) as? Bool != true,
               attribute(field, kAXEnabledAttribute as CFString) as? Bool != false,
-              writable(field, kAXSelectedTextRangeAttribute), writable(field, kAXSelectedTextAttribute)
+              writable(field, kAXSelectedTextRangeAttribute), writable(field, kAXSelectedTextAttribute),
+              editorConstraint?(field) ?? true
         else { return false }
         return true
     }
@@ -408,6 +416,14 @@ import ApplicationServices
             return deny(reason)
         }
         let native = state.nativeInput == true
+        if editorConstraint != nil {
+            guard native else { return reject("unsupported") }
+            switch request.action {
+            case .click: break
+            case .text, .key: guard editor != nil else { return deny("focus") }
+            default: return reject("unsupported")
+            }
+        }
         let deadline = request.deadline ?? (ProcessInfo.processInfo.systemUptime + 0.6)
         guard state.id == request.id, state.box == request.box, state.validForDisplay, state.viewOnly != true,
               state.number == request.number, state.pid > 1, state.number > 0 else { return reject("stale") }
@@ -456,7 +472,7 @@ import ApplicationServices
             reset()
             guard button == 0, mods & 14 == 0 else { return deny("unsupported") }
             if active == app && !focused(state) { return deny("focus") }
-            if native && !singleCanvas(state) {
+            if native && (editorConstraint != nil || !singleCanvas(state)) {
                 let point = CGPoint(x: state.box.x + x, y: state.box.y + y)
                 guard mods == 0, count == 1, placeCaret(state, at: point, verify: stillBound, stillLive: live), live()
                 else { return deny("unsupported") }
