@@ -21,7 +21,7 @@
 
 ## 飞书与 Antigravity
 
-`bash Tests/NativeBackground/build.sh` 只构建临时诊断应用，不自动启动或申请权限。该应用没有网络监听。无参数或 `inspect` 只报告目标窗口与控件数量、是否匹配，不打印标题或文本。`permission` 请求系统授权。
+`bash Tests/NativeBackground/build.sh` 只构建临时诊断应用，不自动启动或申请权限。该应用没有网络监听。无参数或 `inspect` 只读检查窗口与控件数量、目标匹配情况和焦点控件是否支持定位、选区与写入。输出不包含标题、文档路径或输入内容。`permission` 请求系统授权。
 
 仅在用户确认空搜索框或未命名空编辑器已准备好后，才可单独执行相应测试。Antigravity 和 Antigravity IDE 是两个应用，分别报告结果。
 

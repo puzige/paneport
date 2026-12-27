@@ -52,6 +52,31 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
                               fieldDocument:target == .feishu ? nil : document(field))
     }
 
+    // Only fixed labels and capabilities leave the test Mac. In particular,
+    // do not print focused element values, window titles or document paths.
+    static func inspectFocus(_ process: AXUIElement, _ target: TrialTarget) {
+        guard let field = node(process,"AXFocusedUIElement"),
+              let role = get(field,"AXRole") as? String else { print("focus unavailable"); return }
+        let textRoles = ["AXTextField","AXSearchField","AXComboBox","AXTextArea"]
+        guard textRoles.contains(role) else {
+            print("focus", role == "AXWindow" ? "window" : "other")
+            return
+        }
+        guard get(field,"AXSubrole") as? String != "AXSecureTextField",
+              get(field,"AXProtectedContent") as? Bool != true,
+              let w = node(field,"AXWindow") else { print("focus unavailable"); return }
+        func writable(_ key: String) -> Bool {
+            var flag = DarwinBoolean(false)
+            return AXUIElementIsAttributeSettable(field,key as CFString,&flag) == .success && flag.boolValue
+        }
+        var attributes: CFArray?
+        let ranges = AXUIElementCopyParameterizedAttributeNames(field,&attributes) == .success &&
+            (attributes as? [String])?.contains("AXRangeForPosition") == true
+        print("focus",role,"searchRole",get(field,"AXSubrole") as? String == "AXSearchField",
+              "knownTarget",candidate(field,w,target),"rangeAtPoint",ranges,
+              "canSelect",writable("AXSelectedTextRange"),"canEdit",writable("AXSelectedText"))
+    }
+
     @discardableResult
     static func inspect(_ target: TrialTarget, exercise: Bool) -> Bool {
         let bundle = target.rawValue
@@ -63,6 +88,7 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         AXUIElementSetMessagingTimeout(p, 0.12)
         let windows = get(p, "AXWindows") as? [AXUIElement] ?? []
         print(target.label, "windows", windows.count, "background", !app.isActive)
+        if !exercise { inspectFocus(p,target) }
         var truncated = false
         var candidates = [(AXUIElement, AXUIElement)]()
         for w in windows where get(w, "AXSubrole") as? String == "AXStandardWindow" {
