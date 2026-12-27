@@ -5,7 +5,7 @@ const output = $.NSFileHandle.fileHandleWithStandardOutput
 const items = ['1', '2'].map(id => ({
     id, title:'Test', width:800, height:600, number:Number(id)+100, pid:17
 }))
-let ids = [], pending = ''
+let ids = [], pending = '', direct = false
 while (true) {
     const bytes = input.availableData
     if (Number(bytes.length) === 0) break
@@ -15,11 +15,18 @@ while (true) {
         const cmd = JSON.parse(pending.slice(0,n))
         pending = pending.slice(n+1)
         if (cmd.op === 'input') throw Error('Unexpected input on the script channel')
-        if (cmd.op === 'select') ids = cmd.ids
+        if (cmd.op === 'select') {
+            ids = cmd.ids
+            direct = cmd.directInput === true
+        }
+        if (cmd.op === 'list' || cmd.op === 'release') {
+            ids = []
+            direct = false
+        }
         if (cmd.op === 'drop') ids = ids.filter(id => id !== cmd.id)
         const states = ids.map(id => ({ id, number:Number(id)+100, pid:17, clear:true, focus:true,
             box:{ x:40, y:40, width:800, height:600 } }))
-        if (cmd.op === 'select' && cmd.directInput === true) {
+        if (direct) {
             for (const state of states) Object.assign(state, {active:false, focus:false, popups:[], blocked:[]})
         } else if (cmd.op === 'select') {
             Object.assign(states[0], {active:true, clear:false, focus:false, blocked:[],

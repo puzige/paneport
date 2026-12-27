@@ -154,13 +154,22 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         ]
         for state in direct.states! {
             for (var command, expected) in steps {
+                // Session normally polls while inputs are in flight. A serial test
+                // cannot assume twelve round trips fit one 600 ms window snapshot.
+                let snapshot = try await request(browser, ["op":"poll"])
+                precondition(snapshot.error == nil && snapshot.directInput == nil && snapshot.hover == nil)
+                precondition(snapshot.states?.map(\.id) == direct.states?.map(\.id))
+                precondition(snapshot.states?.map(\.number) == direct.states?.map(\.number))
+                let before = DirectInput.received.count
                 command["op"] = "input"
                 command["id"] = state.id
                 command["number"] = state.number
                 command["box"] = ["x":40,"y":40,"width":800,"height":600]
                 let reply = try await request(browser, command)
                 let last = DirectInput.received.last
-                precondition(last?.id == state.id && last?.action == expected)
+                precondition(DirectInput.received.count == before + 1 &&
+                             last?.id == state.id && last?.action == expected,
+                             "Unexpected delivery at step \(before + 1), error=\(reply.error ?? "none")")
                 if expected == .hover(x:0, y:0) {
                     precondition(reply.error == "blocked" && reply.done == nil && reply.cursor == nil)
                 } else {
