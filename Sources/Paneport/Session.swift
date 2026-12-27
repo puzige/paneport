@@ -282,7 +282,7 @@ extension MirrorInput {
         ch.send(["op": "list"]) { [weak self, weak ch] reply in
             guard let self, let ch, self.channel === ch, self.output != .desktop, !self.refreshRequested else { return }
             guard let items = reply.items, reply.error == nil else {
-                self.windowChannelFailed("无法读取窗口，请检查共享端的录屏和辅助功能权限。")
+                self.windowChannelFailed("无法读取窗口，请确认共享端已允许录屏后重试。")
                 return
             }
             if afterRelease, items.isEmpty, let target = self.endpoint, let current = self.engine {

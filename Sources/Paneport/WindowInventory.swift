@@ -102,14 +102,19 @@ enum WindowInventory {
         return index
     }
 
-    // A same-sized auxiliary surface must not shadow a precisely identified
-    // window. Never merge two distinct confirmed AX windows with equal bounds.
-    static func auxiliary(_ target: Record, peers: [Record], anchors: [Anchor]) -> Bool {
-        if anchors.contains(where: { $0.number == target.number }) { return false }
-        let siblings = peers.filter { $0.pid == target.pid && $0.frame == target.frame && $0.number != target.number }
-        if siblings.contains(where: { sibling in anchors.contains { $0.number == sibling.number && $0.frame == sibling.frame } }) {
-            return true
+    // Known AX exclusions hold even when the geometry is changing. Never
+    // infer a window identity or grant control from a title or stacking order.
+    static func auxiliary(_ target: Record, peers: [Record], anchors: [Anchor],
+                          excluded: (Int) -> Bool = { _ in false }) -> Bool {
+        let exact = anchors.indices.filter { anchors[$0].number == target.number }
+        if !exact.isEmpty { return exact.contains(where: excluded) }
+        let unresolved = anchors.indices.filter { anchors[$0].number == nil && anchors[$0].frame == target.frame }
+        if !unresolved.isEmpty { return unresolved.contains(where: excluded) }
+        // Some apps publish a titleless backing plane exactly beneath a named
+        // window. Without independent AX evidence, withhold that ambiguous
+        // plane, but never suppress another named, independently captured window.
+        return target.title.isEmpty && peers.contains {
+            $0.pid == target.pid && $0.frame == target.frame && $0.number != target.number && !$0.title.isEmpty
         }
-        return target.title.isEmpty && siblings.contains { !$0.title.isEmpty }
     }
 }

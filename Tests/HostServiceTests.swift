@@ -379,6 +379,7 @@ private final class SyntheticNativeController: WindowController {
 // Leave the mock awaiting a newline. A timed-out process must be abandoned,
 // with neither a retry nor a stray reply leaking into the next operation.
 private final class StalledAutomationController: WindowController {
+    private var firstList = true
     private let native = SyntheticNativeController()
     private let cancelling: (started: DispatchSemaphore, released: DispatchSemaphore)?
     init(cancelling: (DispatchSemaphore, DispatchSemaphore)? = nil) { self.cancelling = cancelling }
@@ -386,6 +387,8 @@ private final class StalledAutomationController: WindowController {
     func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
         if command.op == "release" { return try chrome(command.bytes) }
         if command.op == "list" {
+            if !firstList { return try chrome(command.bytes) }
+            firstList = false
             cancelling?.started.signal()
             precondition((try? chrome(Data(command.bytes.dropLast()))) == nil)
             precondition((try? chrome(command.bytes)) == nil)
@@ -412,6 +415,8 @@ extension HostTests {
         let ended = try await next(stream)
         precondition(ended.isEmpty)
 
+        let retry = try await send(#"{"op":"list"}"#,to:channel)
+        precondition(retry.items?.map(\.id) == ["1", "2"])
         let started = DispatchSemaphore(value:0), released = DispatchSemaphore(value:0)
         func signalled(_ semaphore: DispatchSemaphore) async -> Bool {
             await withCheckedContinuation { continuation in

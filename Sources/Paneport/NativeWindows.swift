@@ -450,12 +450,14 @@ final class NativeWindows {
     private var selected: [Entry] = []
     private var selectionOrder: [String] = []
     private var browserListed = false
+    private let allowControl: Bool
     private let discovery: () throws -> [WindowInventory.Record]
 
-    init(discovery: @escaping () throws -> [WindowInventory.Record] = {
+    init(allowControl: Bool = true, discovery: @escaping () throws -> [WindowInventory.Record] = {
         let snapshot = try WindowInventory.snapshot()
         return try WindowInventory.ordered(snapshot, stack: NativeWindows.stack())
     }) {
+        self.allowControl = allowControl
         self.discovery = discovery
     }
 
@@ -476,7 +478,7 @@ final class NativeWindows {
         let rows = try Self.stack()
         let byPID = Dictionary(grouping: native, by: \.pid)
         var items = [UInt32: Object]()
-        let trusted = AXIsProcessTrusted()
+        let trusted = allowControl && AXIsProcessTrusted()
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         for pid in Self.candidateProcesses(rows) {
             guard let peers = byPID[pid], let app = NSRunningApplication(processIdentifier: pid),
@@ -496,11 +498,11 @@ final class NativeWindows {
             for target in peers where target.bundle == bundle {
                 guard rows.contains(where: { $0.pid == pid && $0.number == target.number &&
                     $0.layer == 0 && $0.frame == target.frame }),
-                    !WindowInventory.auxiliary(target, peers: peers, anchors: anchors) else { continue }
+                    !WindowInventory.auxiliary(target, peers: peers, anchors: anchors,
+                                               excluded: { Self.excluded(elements[$0]) }) else { continue }
                 var control: Window?
                 if let index = WindowInventory.binding(target, anchors: anchors, stack: rows) {
                     let element = elements[index]
-                    guard !Self.excluded(element) else { continue }
                     if Self.normal(element) {
                         control = Window(app, bundle: bundle, process: process, element: element,
                                          number: target.number, original: target.frame,

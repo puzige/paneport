@@ -336,13 +336,17 @@ private struct HostLines {
     }
 }
 
-// One serial relay owns the optional script. Never restart it on the same
-// control pipe after failure: a late reply belongs to the old selection.
+// One serial relay owns the optional script. A failed attempt is terminal for
+// that snapshot. Only another explicit list can start a fresh child with new pipes.
 private final class ChromeAutomation {
     private var child: Process?
     private var input: FileHandle?
     private var replies: HostLines?
     private var stopped = false
+
+    func beginListing() {
+        if stopped && child == nil { stopped = false }
+    }
 
     func request(_ bytes: Data, op: String, control: HostPipe) throws -> Data {
         if child == nil, op == "release" { return Data(#"{"done":true}"#.utf8) }
@@ -619,6 +623,7 @@ extension NativeWindows: WindowController {}
                 case .reply(let bytes):
                     try pipe.server.write(contentsOf: bytes + Data([10]))
                 case .controller(let command):
+                    if command.op == "list" { automation.beginListing() }
                     var bytes = try native.process(command) { line in
                         try automation.request(line, op: command.op, control: pipe)
                     }

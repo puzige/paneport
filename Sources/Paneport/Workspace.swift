@@ -422,7 +422,7 @@ import Network
             ch.send(["op":"list"]) { [weak self, weak ch] reply in
                 guard let self, let ch, self.browser === ch else { return }
                 guard reply.error == nil, let list = reply.items else {
-                    self.browseFailed("无法获取窗口。请检查共享端的录屏和辅助功能权限。")
+                    self.browseFailed("无法获取窗口，请确认共享端已允许录屏后重试。")
                     return
                 }
                 ch.stop()

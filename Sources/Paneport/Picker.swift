@@ -136,7 +136,7 @@ struct PickerPanel: View {
             VStack(spacing:10) {
                 Image(systemName:"macwindow.on.rectangle").font(.system(size:44)).foregroundStyle(.secondary)
                 Text("没有可打开的窗口").font(.headline)
-                Text("请在共享端打开普通窗口并取消最小化，检查录屏和辅助功能权限后刷新。").foregroundStyle(.secondary)
+                Text("请在共享端打开普通窗口或取消最小化，然后刷新。").foregroundStyle(.secondary)
                 Button("刷新") { model.refresh() }.padding(.top,6)
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
