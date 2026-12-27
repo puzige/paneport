@@ -11,6 +11,8 @@ struct Item: Identifiable, Decodable, Hashable {
     // Older paired hosts and the SSH controller only offer Chrome windows.
     let bundleID: String?
     let appName: String?
+    var viewOnly: Bool? = nil
+    var instance: String? = nil
     var applicationID: String { bundleID ?? "com.google.Chrome" }
     var applicationName: String {
         if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
@@ -25,12 +27,17 @@ struct Item: Identifiable, Decodable, Hashable {
         let id: String
         let pid: Int32?
         let number: UInt32?
+        let viewOnly: Bool
+        var instance: String? = nil
     }
 
-    var identity: Identity { Identity(application: applicationID, id: id, pid: pid, number: number) }
+    var identity: Identity {
+        Identity(application: applicationID, id: id, pid: pid, number: number,
+                 viewOnly: viewOnly == true, instance: instance)
+    }
 
     init(id: String, title: String, width: Int, height: Int, number: UInt32? = nil, pid: Int32? = nil,
-         bundleID: String? = nil, appName: String? = nil) {
+         bundleID: String? = nil, appName: String? = nil, viewOnly: Bool? = nil, instance: String? = nil) {
         self.id = id
         self.title = title
         self.width = width
@@ -39,6 +46,8 @@ struct Item: Identifiable, Decodable, Hashable {
         self.pid = pid
         self.bundleID = bundleID
         self.appName = appName
+        self.viewOnly = viewOnly
+        self.instance = instance
     }
 }
 
@@ -65,7 +74,12 @@ struct ApplicationGroup: Identifiable {
         let ids = Set(previous.map(\.id))
         let candidates = current.filter { wholeApps ? bundleIDs.contains($0.applicationID) : ids.contains($0.id) }
         return !previous.isEmpty && previous.count == ids.count && candidates.count == previous.count &&
-            Set(previous.map(\.identity)) == Set(candidates.map(\.identity))
+            Set(previous.map(\.identity)) == Set(candidates.map(\.identity)) &&
+            previous.allSatisfy { old in
+                old.viewOnly != true || candidates.contains {
+                    $0.id == old.id && $0.width == old.width && $0.height == old.height
+                }
+            }
     }
 }
 
@@ -101,6 +115,32 @@ struct RemoteWindow: Decodable {
     let blocked: [RemoteBox]?
     let number: UInt32
     let pid: Int32
+    var viewOnly: Bool? = nil
+    var bundleID: String? = nil
+    var instance: String? = nil
+
+    var validForDisplay: Bool {
+        guard viewOnly == true else { return box.valid }
+        // At 2×, the capture and decoder allow at most 20 million pixels.
+        return pid > 0 && number > 0 && id == "w\(pid)-\(number)" &&
+            box.x == 0 && box.y == 0 && (80...4096).contains(box.width) &&
+            (80...4096).contains(box.height) && box.width * box.height <= 5_000_000 &&
+            !clear && !focus && active == false && keyboard == false &&
+            popups?.isEmpty == true && blocked?.isEmpty == true
+    }
+
+    // Bind every reply to the user's catalog choice. Legacy control replies
+    // have no process token and may omit the bundle, including over SSH.
+    func matches(_ item: Item) -> Bool {
+        guard validForDisplay, id == item.id, number > 0, pid > 0,
+              item.number == nil || item.number == number,
+              item.pid == nil || item.pid == pid,
+              (item.viewOnly == true) == (viewOnly == true), instance == item.instance,
+              bundleID == item.applicationID || (bundleID == nil && instance == nil) else { return false }
+        guard viewOnly == true else { return true }
+        return !item.isChrome && instance?.isEmpty == false && item.number == number && item.pid == pid &&
+            item.width == box.width && item.height == box.height
+    }
 }
 
 struct ChromeReply: Decodable {
@@ -127,13 +167,13 @@ struct PopupLayout {
         parent = state.box.rect
         guard let current = state.active else {
             // A pre-0.3.1 host doesn't provide a per-point obstruction map.
-            active = state.box.valid && state.focus && state.clear
+            active = state.viewOnly != true && state.box.valid && state.focus && state.clear
             keyboard = active
             popups = []
             blocked = []
             return
         }
-        guard current, state.box.valid, let items = state.popups, items.count <= 4,
+        guard state.viewOnly != true, current, state.box.valid, let items = state.popups, items.count <= 4,
               Set(items.map(\.number)).count == items.count,
               items.allSatisfy({ $0.valid && $0.number != state.number }),
               let areas = state.blocked, areas.count <= 32,

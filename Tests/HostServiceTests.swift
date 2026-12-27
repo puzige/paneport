@@ -83,10 +83,12 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         scope.disconnected()
         precondition(!scope.permits(popup, video:false, now:200.1))
         try nativeScope()
+        try unifiedScope()
         try await nativePeer()
+        try await stalledAutomation()
         try inputScope()
         try await inputService()
-        let service = HostService(makeController: { NativeWindows(discovery: { [] }) })
+        let service = HostService(makeController: { NativeWindows(discovery: { WindowInventory.mockChrome }) })
         func open(_ kind: String, _ number: UInt32, _ pid: Int32 = 17, _ peer: String = "A") throws -> LocalChannel {
             try service.open(peer:peer, kind:kind, number:number, pid:pid)
         }
@@ -168,7 +170,7 @@ extension HostTests {
         var scope = HostScope()
         let listing = try scope.command(list, enabled:true)
         var discoveries = 0
-        let controller = NativeWindows(discovery: { discoveries += 1; return [] })
+        let controller = NativeWindows(discovery: { discoveries += 1; return WindowInventory.mockChrome })
         let response = try controller.process(listing) { _ in
             Data(#"{"items":[{"id":"1","title":"","width":800,"height":600,"number":101,"pid":17}]}"#.utf8)
         }
@@ -273,6 +275,89 @@ extension HostTests {
     }
 }
 
+extension HostTests {
+    static func unifiedScope() throws {
+        let view = Item(id:"w77-201", title:"", width:800, height:600, number:201, pid:77,
+                        bundleID:"com.apple.TextEdit", viewOnly:true, instance:"process-A")
+        let browser = Item(id:"1", title:"", width:800, height:600, number:101, pid:17)
+        let legacy = Item(id:"2", title:"", width:800, height:600)
+        let box = RemoteBox(x:0, y:0, width:800, height:600)
+        let panel = RemotePopup(number:121, box:RemoteBox(x:40,y:40,width:100,height:65), layer:101)
+        let readOnly = RemoteWindow(id:view.id, box:box, clear:false, focus:false, active:false, keyboard:false,
+                                    popups:[], blocked:[], number:201, pid:77, viewOnly:true,
+                                    bundleID:view.bundleID, instance:view.instance)
+        func chrome(_ id: String = "1", _ number: UInt32 = 101, _ pid: Int32 = 17) -> RemoteWindow {
+            RemoteWindow(id:id, box:box, clear:false, focus:false, active:true, keyboard:true,
+                         popups:[panel], blocked:[], number:number, pid:pid)
+        }
+        func reply(_ states: [RemoteWindow]) -> ChromeReply { ChromeReply(states:states,items:nil,error:nil) }
+        let target = HostWindow(number:201,pid:77)
+        let list = try HostScope().command(#"{"op":"list"}"#, enabled:true)
+        var scope = HostScope()
+        var unbound = view
+        unbound.instance = nil
+        precondition((try? scope.receive(list,reply:ChromeReply(states:nil,items:[unbound],error:nil))) == nil)
+        for forged in [
+            Item(id:"1", title:"", width:800, height:600, number:101, pid:17, bundleID:"com.apple.Safari"),
+            Item(id:"1", title:"", width:800, height:600, number:101),
+            Item(id:"1", title:"", width:800, height:600, number:101, pid:77),
+            Item(id:"1", title:"", width:800, height:600, number:201, pid:17),
+            Item(id:"w17-101", title:"", width:800, height:600, number:101, pid:17, bundleID:"com.google.Chrome")
+        ] {
+            let bad = ChromeReply(states:nil,items:[view, forged],error:nil)
+            precondition((try? scope.receive(list,reply:bad)) == nil && !scope.permits(target,video:false))
+        }
+        try scope.receive(list, reply:ChromeReply(states:nil,items:[view,browser,legacy],error:nil))
+        precondition(scope.permits(target,video:false) && scope.instance(target) == "process-A")
+        let select = try scope.command(#"{"op":"select","ids":["w77-201","1"],"width":900,"height":600}"#)
+        let old = try scope.command(#"{"op":"select","ids":["2"],"width":900,"height":600}"#)
+        scope = HostScope() // Peer.route clears grants before applying a select response.
+        for bad in [chrome("1",102), chrome("1",101,18)] {
+            precondition((try? scope.receive(select,reply:reply([readOnly,bad]))) == nil)
+            precondition(!scope.permits(target,video:true))
+        }
+        for bad in [chrome("2",101), chrome("2",201,77), chrome("2",102,77), chrome("2",102,18)] {
+            precondition((try? scope.receive(old,reply:reply([bad]))) == nil)
+        }
+        try scope.receive(old, reply:reply([chrome("2",102)]))
+        let oldPoll = try scope.command(#"{"op":"poll"}"#)
+        precondition((try? scope.receive(oldPoll,reply:reply([chrome("2",103)]))) == nil)
+
+        try scope.receive(select,reply:reply([readOnly,chrome()]))
+        precondition(scope.permits(target,video:true) && scope.instance(target) == "process-A")
+        precondition(scope.permits(HostWindow(number:121,pid:17),video:false))
+        precondition(!scope.permits(HostWindow(number:121,pid:77),video:false))
+        for forbidden in [#"{"op":"focus","id":"w77-201"}"#, #"{"op":"pan","id":"w77-201","x":0}"#,
+                          #"{"op":"size","id":"w77-201","width":900,"height":600}"#,
+                          #"{"op":"input","id":"w77-201","kind":"hover","x":0,"y":0,"number":201,"box":{"x":0,"y":0,"width":800,"height":600}}"#] {
+            precondition((try? scope.request(Data(forbidden.utf8),directInputEnabled:true)) == nil)
+        }
+        let focus = try scope.command(#"{"op":"focus","id":"1"}"#)
+        try scope.receive(focus,reply:reply([readOnly,chrome()]))
+        let poll = try scope.command(#"{"op":"poll"}"#)
+        var upgraded = readOnly, relaunched = readOnly, changed = readOnly, omitted = readOnly
+        upgraded.viewOnly = nil
+        relaunched.instance = "process-B"
+        changed.bundleID = "com.apple.Safari"
+        omitted.bundleID = nil
+        let popup = RemoteWindow(id:view.id, box:box, clear:false, focus:false, active:true, keyboard:true,
+                                 popups:[panel], blocked:[], number:201, pid:77, viewOnly:true,
+                                 bundleID:view.bundleID, instance:view.instance)
+        for bad in [upgraded, relaunched, changed, omitted, popup] {
+            var copy = scope
+            precondition((try? copy.receive(poll,reply:reply([chrome(),bad]))) == nil)
+            precondition(!copy.permits(target,video:true) && !copy.permits(HostWindow(number:101,pid:17),video:true))
+            precondition((try? copy.receive(select,reply:reply([bad,chrome()]))) == nil)
+        }
+        var retained = scope
+        try retained.receive(retained.command(#"{"op":"drop","id":"1"}"#),reply:reply([readOnly]))
+        precondition(retained.permits(target,video:true) && retained.popups.isEmpty)
+        try scope.receive(scope.command(#"{"op":"drop","id":"w77-201"}"#),reply:reply([chrome()]))
+        precondition(!scope.permits(target,video:true) && scope.permits(HostWindow(number:101,pid:17),video:true))
+        print("Catalog identity, process lifetime, legacy Chrome binding and view-only grants passed")
+    }
+}
+
 
 // No AX/CG access. Only the controller is synthetic; use the full Peer.route,
 // select reset, media grants, disconnect, re-list and revocation path.
@@ -280,13 +365,72 @@ private final class SyntheticNativeController: WindowController {
     func release() {}
     func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
         if command.op == "list" {
-            return Data(#"{"items":[{"id":"w77-201","bundleID":"com.apple.TextEdit","appName":"Test","title":"","width":800,"height":600,"pid":77,"number":201}]}"#.utf8)
+            // Use our own process with a stale instance to check the media-open
+            // guard without consulting any other running application.
+            return Data(#"{"items":[{"id":"w77-201","bundleID":"com.apple.TextEdit","appName":"Test","title":"","width":800,"height":600,"pid":77,"number":201},{"id":"w\#(getpid())-202","bundleID":"com.apple.TextEdit","instance":"expired","viewOnly":true,"title":"","width":800,"height":600,"pid":\#(getpid()),"number":202}]}"#.utf8)
+        }
+        if command.ids == ["w\(getpid())-202"] {
+            return Data(#"{"states":[{"id":"w\#(getpid())-202","bundleID":"com.apple.TextEdit","instance":"expired","viewOnly":true,"box":{"x":0,"y":0,"width":800,"height":600},"number":202,"pid":\#(getpid()),"clear":false,"focus":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}]}"#.utf8)
         }
         return Data(#"{"states":[{"id":"w77-201","box":{"x":10,"y":50,"width":800,"height":600},"number":201,"pid":77,"clear":true,"focus":true,"active":true,"popups":[],"blocked":[]}]}"#.utf8)
     }
 }
 
+// Leave the mock awaiting a newline. A timed-out process must be abandoned,
+// with neither a retry nor a stray reply leaking into the next operation.
+private final class StalledAutomationController: WindowController {
+    private let native = SyntheticNativeController()
+    private let cancelling: (started: DispatchSemaphore, released: DispatchSemaphore)?
+    init(cancelling: (DispatchSemaphore, DispatchSemaphore)? = nil) { self.cancelling = cancelling }
+    func release() { cancelling?.released.signal() }
+    func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
+        if command.op == "release" { return try chrome(command.bytes) }
+        if command.op == "list" {
+            cancelling?.started.signal()
+            precondition((try? chrome(Data(command.bytes.dropLast()))) == nil)
+            precondition((try? chrome(command.bytes)) == nil)
+        }
+        return try native.process(command,chrome:chrome)
+    }
+}
+
 extension HostTests {
+    @MainActor static func stalledAutomation() async throws {
+        let service = HostService(makeController: { StalledAutomationController() })
+        defer { service.stop() }
+        let channel = try service.open(peer:"N",kind:"control",number:0,pid:0)
+        let first = try await send(#"{"op":"release"}"#,to:channel)
+        precondition(first.done == true)
+        let list = try await send(#"{"op":"list"}"#,to:channel)
+        precondition(list.items?.first?.id == "w77-201")
+        try await send(#"{"op":"select","ids":["w77-201"],"width":900,"height":600}"#,to:channel)
+        let stream = try service.open(peer:"N",kind:"stream",number:201,pid:77)
+        let data = try await next(stream)
+        precondition(data == Data([201,77,4]))
+        let release = try await send(#"{"op":"release"}"#,to:channel)
+        precondition(release.done == true)
+        let ended = try await next(stream)
+        precondition(ended.isEmpty)
+
+        let started = DispatchSemaphore(value:0), released = DispatchSemaphore(value:0)
+        func signalled(_ semaphore: DispatchSemaphore) async -> Bool {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(returning: semaphore.wait(timeout:.now() + 2) == .success)
+                }
+            }
+        }
+        let cancelled = HostService(makeController: { StalledAutomationController(cancelling:(started,released)) })
+        let blocked = try cancelled.open(peer:"N",kind:"control",number:0,pid:0)
+        try blocked.write!.write(contentsOf:Data("{\"op\":\"list\"}\n".utf8))
+        let waiting = await signalled(started)
+        precondition(waiting)
+        cancelled.revoke(peer:"N")
+        let restored = await signalled(released)
+        precondition(restored, "Revocation should release native windows before the list deadline")
+        print("A stalled Chrome list leaves native control, media, release and cancellation available")
+    }
+
     @MainActor static func nativePeer() async throws {
         let service = HostService(makeController: { SyntheticNativeController() })
         defer { service.stop() }
@@ -305,6 +449,11 @@ extension HostTests {
         preview.close()
         precondition((try? open("frame", peer:"Z")) == nil)
         let control = try open("control")
+        try await send(list, to:control)
+        precondition((try? service.open(peer:"N",kind:"frame",number:202,pid:getpid())) == nil)
+        let stale = try await send(#"{"op":"select","ids":["w\#(getpid())-202"],"width":900,"height":600}"#,to:control)
+        precondition(stale.states?.first?.viewOnly == true)
+        precondition((try? service.open(peer:"N",kind:"stream",number:202,pid:getpid())) == nil)
         try await send(list, to:control)
         try await send(select, to:control)
         let stream = try open("stream")

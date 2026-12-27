@@ -19,11 +19,16 @@ struct HostScope {
         let popup: RemotePopup
     }
 
-    private var catalog = Set<String>()
-    private var previews = Set<HostWindow>()
-    private var native = [HostWindow: String]()
+    private var catalog = [String: Item]()
+    // Preview grants outlive the listing pipe. Keep only the identity, not titles.
+    private var grants = [HostWindow: Item.Identity]()
 
-    func nativeBundle(_ window: HostWindow) -> String? { native[window] }
+    func nativeBundle(_ window: HostWindow) -> String? {
+        guard let app = grants[window]?.application, app != "com.google.Chrome" else { return nil }
+        return app
+    }
+
+    func instance(_ window: HostWindow) -> String? { grants[window]?.instance }
     private var expires: TimeInterval = 0
     private var selected = [String: RemoteWindow]()
     private var inputExpiry: TimeInterval = 0
@@ -35,7 +40,7 @@ struct HostScope {
                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         if selected.values.contains(where: { $0.target == window }) { return true }
         guard !video else { return false }
-        return (now < expires && previews.contains(window)) ||
+        return (now < expires && grants[window] != nil) ||
             (now < popupExpiry && popups[window] != nil)
     }
 
@@ -45,7 +50,7 @@ struct HostScope {
         let ids: [String]
         let directInput: Bool
         // Peer.route clears the outgoing scope before the select reply.
-        let nativeCatalog: [HostWindow: String]
+        let catalog: [String: Item]
     }
 
     enum Request {
@@ -71,7 +76,8 @@ struct HostScope {
         if op == "input" {
             do {
                 guard directInputEnabled, directInput, !selected.isEmpty else { throw HostInputRequest.Rejection.unavailable }
-                guard now < inputExpiry, let id = fields["id"] as? String, let state = selected[id]
+                guard now < inputExpiry, let id = fields["id"] as? String, let state = selected[id],
+                      catalog[id]?.isChrome == true, state.viewOnly != true
                 else { throw HostInputRequest.Rejection.stale }
                 return .input(try HostInputRequest(fields, for: state), state)
             } catch where fields["kind"] as? String == "hover" {
@@ -102,16 +108,17 @@ struct HostScope {
             }
             guard selected.isEmpty, let chosen = fields["ids"] as? [String],
                   (1...2).contains(chosen.count), Set(chosen).count == chosen.count,
-                  chosen.allSatisfy(catalog.contains),
+                  chosen.allSatisfy({ catalog[$0] != nil }),
                   integer("width", in: 320...16384), integer("height", in: 240...16384)
             else { throw denied }
-            if direct && chosen.contains(where: { $0.hasPrefix("w") }) { throw denied }
+            if direct && chosen.contains(where: { catalog[$0]?.isChrome != true }) { throw denied }
             ids = chosen
         case "poll":
             guard !selected.isEmpty else { throw denied }
         case "focus", "drop", "size", "pan":
             keys.insert("id")
-            guard let id = fields["id"] as? String, selected[id] != nil else { throw denied }
+            guard let id = fields["id"] as? String, let state = selected[id],
+                  op == "drop" || state.viewOnly != true else { throw denied }
             if op == "focus" && directInput { throw denied }
             if op == "drop" {
                 guard ids.count == 2 else { throw denied }
@@ -129,45 +136,69 @@ struct HostScope {
         guard Set(fields.keys) == keys else { throw denied }
         let bytes = try JSONSerialization.data(withJSONObject: fields) + Data([10])
         return .controller(Command(bytes: bytes, op: op, ids: ids, directInput: direct,
-                                   nativeCatalog: op == "select" ? native : [:]))
+                                   catalog: op == "select" ? catalog : [:]))
     }
 
     mutating func receive(_ command: Command, reply: ChromeReply,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws {
         let invalid = CocoaError(.fileReadCorruptFile)
         let previous = selected
-        let bindings = command.op == "select" ? command.nativeCatalog : native
+        let bindings = command.op == "select" ? command.catalog : catalog
         self = HostScope()
         guard reply.error == nil, command.op != "release" else { return }
-        directInput = command.directInput
+        // Publish no partial grants if a later entry fails validation.
+        var next = HostScope()
+        next.directInput = command.directInput
         if command.op == "list" {
             guard let items = reply.items else { throw invalid }
+            var numbers = Set<UInt32>()
+            var owners = [Int32: Item.Identity]()
             for item in items {
                 let numeric = item.id.utf8.allSatisfy { (48...57).contains($0) }
                 guard !item.id.isEmpty, item.id.utf8.count <= 32,
-                      catalog.insert(item.id).inserted else { throw invalid }
-                if !numeric {
+                      next.catalog[item.id] == nil else { throw invalid }
+                if numeric {
+                    // Older Chrome controllers can identify a window only at selection.
+                    guard item.isChrome, item.viewOnly != true, item.instance == nil,
+                          (item.number == nil) == (item.pid == nil) else { throw invalid }
+                } else {
                     guard let number = item.number, let pid = item.pid,
                           let bundle = item.bundleID, NativeWindows.supports(bundle),
+                          item.instance?.isEmpty != true,
                           item.id == NativeWindows.identifier(pid, number) else { throw invalid }
-                    native[HostWindow(number: number, pid: pid)] = bundle
+                    if item.viewOnly == true {
+                        let frame = CGRect(x:0, y:0, width:item.width, height:item.height)
+                        guard item.instance != nil, WindowInventory.supportedSize(frame) else { throw invalid }
+                    }
                 }
-                // Ambiguous and private windows are excluded by Chrome.js.
+                next.catalog[item.id] = item
                 guard let number = item.number, let pid = item.pid else { continue }
-                guard number > 0, pid > 0,
-                      previews.insert(HostWindow(number: number, pid: pid)).inserted else { throw invalid }
+                guard number > 0, pid > 0, numbers.insert(number).inserted else { throw invalid }
+                if let owner = owners[pid] {
+                    guard owner.application == item.applicationID, owner.instance == item.instance else { throw invalid }
+                }
+                owners[pid] = item.identity
+                next.grants[HostWindow(number: number, pid: pid)] = item.identity
             }
-            expires = now + 90
+            next.expires = now + 90
         } else {
             guard let states = reply.states, states.count == command.ids.count,
                   Set(states.map(\.id)) == Set(command.ids),
                   Set(states.map(\.number)).count == states.count else { throw invalid }
             for state in states {
-                guard state.number > 0, state.pid > 0, state.box.valid,
+                guard let item = bindings[state.id], state.matches(item),
                       command.op == "select" || previous[state.id]?.target == state.target else { throw invalid }
-                if state.id.hasPrefix("w") {
-                    guard let bundle = bindings[state.target], NativeWindows.supports(bundle),
-                          !directInput, state.id == NativeWindows.identifier(state.pid, state.number),
+                if item.isChrome {
+                    // An unnumbered legacy item cannot claim a different listed
+                    // window, a native application's PID, or a replacement Chrome.
+                    if item.number == nil, command.op == "select" {
+                        guard !bindings.values.contains(where: {
+                            $0.number == state.number ||
+                            ($0.isChrome ? $0.pid != nil && $0.pid != state.pid : $0.pid == state.pid)
+                        }) else { throw invalid }
+                    }
+                } else {
+                    guard !command.directInput, NativeWindows.supports(item.applicationID),
                           let panels = state.popups else { throw invalid }
                     for panel in panels where !(101...104).contains(panel.layer) {
                         guard state.active == true, panels.count == 1, panel.layer == 200,
@@ -175,27 +206,32 @@ struct HostScope {
                               PopupLayout.screen.contains(panel.box.rect),
                               panel.box.rect.intersects(state.box.rect) else { throw invalid }
                     }
-                    native[state.target] = bundle
-                } else if bindings[state.target] != nil { throw invalid }
-                selected[state.id] = state
+                }
+                next.catalog[state.id] = item
+                next.grants[state.target] = item.identity
+                next.selected[state.id] = state
             }
-            if directInput { inputExpiry = now + 0.6 }
-
-            // Only the active, already bound parent can lend its PID to a popup.
-            // Never carry popup access across a poll or grant it for a video stream.
-            let active = states.filter { $0.active == true }
-            guard active.count == 1, let state = active.first, let parent = selected[state.id]?.target else { return }
-            let layout = PopupLayout(state)
-            guard layout.active, !layout.popups.isEmpty else { return }
-            guard !layout.popups.contains(where: { panel in
-                states.contains(where: { $0.number == panel.number })
-            }) else { return }
-            for panel in layout.popups {
-                let target = HostWindow(number: panel.number, pid: parent.pid)
-                popups[target] = PopupGrant(parent: parent, popup: panel)
-            }
-            popupExpiry = now + 0.6
+            if next.directInput { next.inputExpiry = now + 0.6 }
+            next.grantPopups(now: now)
         }
+        self = next
+    }
+
+    // Only the active, controllable parent can lend its PID to a popup.
+    // Never carry popup access across a poll or grant it for a video stream.
+    private mutating func grantPopups(now: TimeInterval) {
+        let active = selected.values.filter { $0.viewOnly != true && $0.active == true }
+        guard active.count == 1, let state = active.first else { return }
+        let layout = PopupLayout(state)
+        guard layout.active, !layout.popups.isEmpty else { return }
+        guard !layout.popups.contains(where: { panel in
+            selected.values.contains(where: { $0.number == panel.number })
+        }) else { return }
+        for panel in layout.popups {
+            let target = HostWindow(number: panel.number, pid: state.pid)
+            popups[target] = PopupGrant(parent: state.target, popup: panel)
+        }
+        popupExpiry = now + 0.6
     }
 
     mutating func clearPopups() {
@@ -220,13 +256,10 @@ private final class HostPipe: Sendable {
     let target: HostWindow?
     let video: Bool
     let popup: HostScope.PopupGrant?
-    private let child: Process?
     private let cancelled = OSAllocatedUnfairLock(initialState: false)
     var stopped: Bool { cancelled.withLock { $0 } }
 
-    init(target: HostWindow? = nil, video: Bool = false, popup: HostScope.PopupGrant? = nil,
-         child: Process? = nil) throws {
-        self.child = child
+    init(target: HostWindow? = nil, video: Bool = false, popup: HostScope.PopupGrant? = nil) throws {
         self.target = target
         self.video = video
         self.popup = popup
@@ -258,12 +291,6 @@ private final class HostPipe: Sendable {
         // Keep the descriptor alive until the worker has returned. Shutdown
         // interrupts blocked reads and tells the encoder to release the stream.
         shutdown(server.fileDescriptor, SHUT_RDWR)
-        // Even a controller blocked on an Apple Event must stop after revocation.
-        if let child {
-            DispatchQueue.global().asyncAfter(deadline: .now()+4) {
-                if child.isRunning { child.terminate() }
-            }
-        }
     }
 
     func channel() -> LocalChannel {
@@ -276,8 +303,13 @@ private struct HostLines {
     private var pending = Data()
     init(_ file: FileHandle) { self.file = file }
 
-    mutating func next(limit: Int) throws -> Data? {
+    mutating func next(limit: Int, control: HostPipe? = nil, deadline: ContinuousClock.Instant? = nil) throws -> Data? {
         while true {
+            if let control {
+                guard !control.stopped, deadline.map({ .now < $0 }) ?? true else {
+                    throw NativeWindows.Failure.changed
+                }
+            }
             if let end = pending.firstIndex(of: 10) {
                 let line = pending[..<end]
                 guard line.count <= limit else { throw CocoaError(.fileReadTooLarge) }
@@ -285,6 +317,14 @@ private struct HostLines {
                 return Data(line)
             }
             guard pending.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+            // A script blocked in an Apple Event must not keep native windows
+            // waiting on disconnect or indefinitely delay their first list.
+            if control != nil {
+                var event = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&event, 1, 100)
+                if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+                guard ready > 0 else { throw CocoaError(.fileReadUnknown) }
+            }
             // FileHandle.read(upToCount:) on macOS can wait for the full count.
             // Neither side sends another line until a reply has been relayed.
             var chunk = [UInt8](repeating: 0, count: min(limit+1, 16384))
@@ -292,6 +332,58 @@ private struct HostLines {
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { return nil }
             pending.append(contentsOf: chunk.prefix(count))
+        }
+    }
+}
+
+// One serial relay owns the optional script. Never restart it on the same
+// control pipe after failure: a late reply belongs to the old selection.
+private final class ChromeAutomation {
+    private var child: Process?
+    private var input: FileHandle?
+    private var replies: HostLines?
+    private var stopped = false
+
+    func request(_ bytes: Data, op: String, control: HostPipe) throws -> Data {
+        if child == nil, op == "release" { return Data(#"{"done":true}"#.utf8) }
+        guard !stopped, !control.stopped else { throw NativeWindows.Failure.changed }
+        let deadline = op == "list" ? ContinuousClock.now + .seconds(3) : nil
+        do {
+            if child == nil {
+                guard let script = Bundle.main.url(forResource: "Chrome", withExtension: "js") else {
+                    throw NativeWindows.Failure.changed
+                }
+                let process = Process(), stdin = Pipe(), stdout = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-l", "JavaScript", script.path]
+                process.standardInput = stdin
+                process.standardOutput = stdout
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                child = process
+                input = stdin.fileHandleForWriting
+                replies = HostLines(stdout.fileHandleForReading)
+            }
+            guard !control.stopped, let input else { throw NativeWindows.Failure.changed }
+            try input.write(contentsOf: bytes)
+            guard let line = try replies?.next(limit: 4_194_304, control: control, deadline: deadline)
+            else { throw NativeWindows.Failure.changed }
+            return line
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    func close() {
+        stopped = true
+        try? input?.close() // let Chrome.js restore its windows on EOF
+        input = nil
+        replies = nil
+        guard let child else { return }
+        self.child = nil
+        DispatchQueue.global().asyncAfter(deadline: .now() + 4) {
+            if child.isRunning { child.terminate() }
         }
     }
 }
@@ -394,7 +486,7 @@ extension NativeWindows: WindowController {}
         // Report changes only. No titles, identifiers, coordinates or input events.
         func noteInputState(_ states: [RemoteWindow]?) {
             guard let states, !states.isEmpty else { lastInputState = nil; return }
-            let current = states.first { $0.active == true }.map(PopupLayout.init)
+            let current = states.first { $0.viewOnly != true && $0.active == true }.map(PopupLayout.init)
             let status = "active=\(current?.active == true) keyboard=\(current?.keyboard == true) panels=\(current?.popups.count ?? 0) blocked=\(current?.blocked.count ?? 0)"
             guard status != lastInputState else { return }
             lastInputState = status
@@ -441,22 +533,14 @@ extension NativeWindows: WindowController {}
         let denied = CocoaError(.fileReadNoPermission)
         guard !peer.isEmpty else { throw denied }
         if kind == "control" {
-            guard number == 0, pid == 0,
-                  let script = Bundle.main.url(forResource: "Chrome", withExtension: "js") else { throw denied }
+            guard number == 0, pid == 0 else { throw denied }
             revoke(peer: peer)
             let entry = Peer(input: makeInput())
-            let child = Process(), input = Pipe(), output = Pipe()
-            let pipe = try HostPipe(child: child)
-            child.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            child.arguments = ["-l", "JavaScript", script.path]
-            child.standardInput = input
-            child.standardOutput = output
-            child.standardError = FileHandle.nullDevice
-            try child.run()
+            let pipe = try HostPipe()
             entry.control = pipe
             peers[peer] = entry
             DispatchQueue.global(qos: .userInitiated).async { [makeController] in
-                Self.relay(pipe, input.fileHandleForWriting, output.fileHandleForReading, entry, makeController())
+                Self.relay(pipe, entry, makeController())
             }
             return pipe.channel()
         }
@@ -471,7 +555,11 @@ extension NativeWindows: WindowController {}
         guard entry.scope.permits(target, video: video, now: now) else { throw denied }
         let popup = entry.scope.popups[target]
         let mode: Int32
-        let expectedBundle = entry.scope.nativeBundle(popup?.parent ?? target)
+        let parent = popup?.parent ?? target
+        let expectedBundle = entry.scope.nativeBundle(parent)
+        if let instance = entry.scope.instance(parent) {
+            guard WindowInventory.instance(pid: parent.pid) == instance else { throw denied }
+        }
         if let bundle = expectedBundle {
             guard NativeWindows.supports(bundle) else { throw denied }
             mode = popup.map { $0.popup.layer == 200 ? 6 : 5 } ?? (video ? 4 : 3)
@@ -507,11 +595,11 @@ extension NativeWindows: WindowController {}
         return pipe.channel()
     }
 
-    private nonisolated static func relay(_ pipe: HostPipe, _ input: FileHandle,
-                                           _ output: FileHandle, _ entry: Peer, _ native: any WindowController) {
+    private nonisolated static func relay(_ pipe: HostPipe, _ entry: Peer, _ native: any WindowController) {
+        let automation = ChromeAutomation()
         defer {
             pipe.cancel()
-            try? input.close() // allow Chrome.js to restore geometry on EOF
+            automation.close()
             native.release()
             DispatchQueue.main.async {
                 if entry.control === pipe {
@@ -520,7 +608,7 @@ extension NativeWindows: WindowController {}
                 }
             }
         }
-        var requests = HostLines(pipe.server), replies = HostLines(output)
+        var requests = HostLines(pipe.server)
         do {
             while let line = try requests.next(limit: HostScope.lineLimit) {
                 let route = try DispatchQueue.main.sync {
@@ -532,9 +620,7 @@ extension NativeWindows: WindowController {}
                     try pipe.server.write(contentsOf: bytes + Data([10]))
                 case .controller(let command):
                     var bytes = try native.process(command) { line in
-                        try input.write(contentsOf: line)
-                        guard let response = try replies.next(limit: 4_194_304) else { throw NativeWindows.Failure.changed }
-                        return response
+                        try automation.request(line, op: command.op, control: pipe)
                     }
                     let reply = try JSONDecoder().decode(ChromeReply.self, from: bytes)
                     let advertise = try DispatchQueue.main.sync {

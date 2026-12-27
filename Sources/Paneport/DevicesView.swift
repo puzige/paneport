@@ -372,7 +372,7 @@ struct DevicesView: View {
                 }
                 if !inputAllowed {
                     HStack {
-                        permission("辅助功能", detail: "列出和调整普通应用窗口、在后台操作 Chrome 需要此权限。")
+                        permission("辅助功能", detail: "未授权时，普通应用窗口只能查看。调整窗口和后台操作 Chrome 需要此权限。")
                         settingsButton("com.apple.preference.security?Privacy_Accessibility", label: "打开辅助功能设置")
                     }
                 }

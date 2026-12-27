@@ -125,9 +125,14 @@ struct NSScreen {
     var acceptsMouseMovedEvents = false, isMiniaturized = false
     let backingScaleFactor: CGFloat = 2
     var minSize = NSSize.zero, maxSize = NSSize.zero
+    static func frameRect(forContentRect rect: NSRect, styleMask: NSWindow.StyleMask) -> NSRect {
+        var frame = rect
+        if styleMask.contains(.titled) { frame.size.height += 28 }
+        return frame
+    }
     init(contentRect: NSRect, styleMask: NSWindow.StyleMask, backing: NSWindow.BackingStoreType,
          defer: Bool, screen: NSScreen) {
-        self.frame = contentRect
+        self.frame = Self.frameRect(forContentRect: contentRect, styleMask: styleMask)
         self.screen = screen
     }
     func setFrame(_ rect: NSRect, display: Bool) { frame = rect }
@@ -144,10 +149,13 @@ struct NSScreen {
     }
     func invalidateShadow() {}
     func deminiaturize(_ sender: Any?) {}
-    func close() {}
+    func close() {
+        delegate?.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: self))
+    }
 }
 @MainActor final class Board: NSObject {
     let remoteID: String, number: UInt32, pid: Int32
+    let viewOnly: Bool
     var desired: CGSize?, offset: Int?, last: CVPixelBuffer?
     var localAction = 0, drawableSize = CGSize.zero, box = CGRect.zero
     var bounds: CGRect { CGRect(origin: .zero, size: box.size) }
@@ -160,6 +168,7 @@ struct NSScreen {
         remoteID = state.id
         number = state.number
         pid = state.pid
+        viewOnly = state.viewOnly == true
     }
     func permits(_ input: MirrorInput) -> Bool {
         if case .hover = input { return !popupBlocked }
@@ -286,6 +295,7 @@ struct NSScreen {
         print("Session passed: direct desktop, controller release, engine reuse, recovery and disconnect")
         try controlRecovery()
         try mixedSelection()
+        try viewOnlySelection()
         try directInputs()
         var retries = 0
         session.onAuthenticationFailure = { retries += 1 }
@@ -418,6 +428,84 @@ struct NSScreen {
         precondition(opened.count == 2 && opened[1].applicationID == "com.apple.TextEdit" && !session.directInput)
         session.disconnect()
         print("Mixed Chrome and native selection, process replacement and foreground-only routing passed")
+    }
+
+    static func viewOnlySelection() throws {
+        let session = Session()
+        let target = Endpoint(host:"fixture.invalid", user:"tester", peerID:"paired")
+        let item = #"{"id":"w8-32","title":"Draft","width":840,"height":520,"pid":8,"number":32,"bundleID":"com.apple.TextEdit","instance":"run-a","viewOnly":true}"#
+        let state = #"{"id":"w8-32","pid":8,"number":32,"bundleID":"com.apple.TextEdit","instance":"run-a","viewOnly":true,"box":{"x":0,"y":0,"width":840,"height":520},"focus":false,"clear":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}"#
+        let list = #"{"directInput":true,"items":["# + item + "]}"
+        let reply = #"{"states":["# + state + "]}"
+        let upgraded = reply.replacingOccurrences(of: #""viewOnly":true,"#, with: "")
+        let reused = reply.replacingOccurrences(of: "run-a", with: "run-b")
+        let rebound = reply.replacingOccurrences(of: "com.apple.TextEdit", with: "com.apple.Preview")
+        let resized = reply.replacingOccurrences(of: "840", with: "841")
+        var opened = [Item]()
+        session.onMirrors = { opened = $0 }
+        session.connect(target, password: UUID().uuidString)
+        wait("view-only login") { VNCSession.current?.connectionState.isConnected == true }
+        VNCSession.current?.deliverFrame()
+        wait("view-only list") { Chrome.current?.op == "list" }
+        let ch = Chrome.current!
+        func select(_ catalog: String = list) throws {
+            try ch.reply(catalog)
+            session.open(ids:["w8-32"])
+            precondition(ch.op == "select" && ch.request["directInput"] == nil)
+        }
+        for bad in [upgraded, reused, rebound, resized] {
+            try select()
+            try ch.reply(bad)
+            precondition(ch.op == "list" && opened.isEmpty)
+        }
+        try select()
+        try ch.reply(reply)
+        precondition(opened.count == 1 && opened[0].viewOnly == true && !session.directInput)
+        let window = NSApp.keyWindow!, board = window.contentView as! Board
+        precondition(board.viewOnly && window.title.contains("只读") && !session.allowsInput(board))
+        session.reveal(id:board.remoteID)
+        session.requestFocus(board)
+        session.windowDidBecomeKey(Notification(name:NSWindow.didBecomeKeyNotification, object:window))
+        window.frame.size.width = 2300
+        session.windowDidMove(Notification(name:NSWindow.didMoveNotification, object:window))
+        session.windowDidResize(Notification(name:NSWindow.didResizeNotification, object:window))
+        precondition(board.desired == nil && board.offset == nil)
+        wait("view-only poll") { ch.busy }
+        precondition(ch.op == "poll")
+        try ch.reply(upgraded)
+        precondition(ch.op == "list" && opened.isEmpty)
+        func large(_ json: String) -> String {
+            json.replacingOccurrences(of: "840", with:"2500").replacingOccurrences(of:"520", with:"2000")
+        }
+        try select(large(list))
+        try ch.reply(large(reply))
+        let fitted = NSApp.keyWindow!, largeBoard = fitted.contentView as! Board
+        precondition(largeBoard.box.size == CGSize(width:2500,height:2000))
+        precondition(NSScreen.main!.visibleFrame.contains(fitted.frame))
+        precondition(fitted.frame.size == CGSize(width:1090,height:900))
+        session.close(id:largeBoard.remoteID)
+        precondition(ch.op == "list" && opened.isEmpty)
+        let chrome = #"{"id":"1","title":"Tab","width":840,"height":520}"#
+        let chromeState = #"{"id":"1","pid":6,"number":30,"box":{"x":0,"y":0,"width":840,"height":520},"focus":true,"clear":true}"#
+        try ch.reply(#"{"directInput":true,"items":["# + item + "," + chrome + "]}")
+        session.open(ids:["w8-32","1"])
+        precondition(ch.op == "select" && ch.request["directInput"] == nil)
+        try ch.reply(#"{"states":["# + state + "," + chromeState + "]}")
+        precondition(opened.count == 2)
+        session.reveal(id:"1")
+        session.reveal(id:"w8-32")
+        wait("cancel stale focus") { ch.busy }
+        precondition(ch.op == "poll")
+        try ch.reply(#"{"states":["# + state + "," + chromeState + "]}")
+        session.close(id:"1")
+        wait("drop interactive window") { ch.busy }
+        precondition(ch.op == "drop" && ch.request["id"] as? String == "1")
+        try ch.reply(reply)
+        precondition(opened.count == 1 && opened.first?.viewOnly == true)
+        wait("view-only survivor") { ch.busy }
+        precondition(ch.op == "poll")
+        session.disconnect()
+        print("Read-only selection, identity, focus, local fit, close and capability revalidation passed")
     }
 
     static func directInputs() throws {

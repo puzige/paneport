@@ -37,6 +37,15 @@ import SwiftUI
         model.items = [chrome] + drafts.prefix(2)
         model.chooseApplication(model.applications.first { $0.id == "com.apple.TextEdit" }!)
         precondition(model.chosen == ["w8-1","w8-2"] && model.canOpen)
+        var readOnly = drafts[0]
+        readOnly.viewOnly = true
+        readOnly.instance = "process-a"
+        model.items = [readOnly, drafts[1]]
+        layout(690,470)
+        model.pickMode(.windows)
+        model.toggle(readOnly)
+        precondition(model.canOpen && model.chosen == [readOnly.id])
+        layout(690,470)
         model.disconnect()
         precondition(!model.connected && model.chosen.isEmpty && model.previews.isEmpty)
         print("Offscreen SwiftUI picker, overflow drill-down, mixed selection, whole app and disconnect passed")
@@ -66,6 +75,19 @@ import SwiftUI
         precondition(opening.receive([drafts[0]],selection:selection,refresh:refresh) == .retry)
         precondition(opening.receive([chrome,drafts[1],drafts[0]],selection:selection,refresh:refresh) == .open)
         precondition(opening.ids == selected.map(\.id))
+        var readOnly = selected[0]
+        readOnly.viewOnly = true
+        readOnly.instance = "process-a"
+        var upgraded = readOnly
+        upgraded.viewOnly = false
+        var relaunched = readOnly
+        relaunched.instance = "process-b"
+        let passive = LoginCatalog(device:endpoint, mode:.windows, selection:selection, items:[readOnly,selected[1]])
+        for changed in [upgraded, relaunched] {
+            precondition(passive.receive([changed],selection:selection,refresh:refresh) == .reselect)
+            precondition(passive.receive([changed,selected[1]],selection:selection,refresh:refresh) == .reselect)
+        }
+        precondition(passive.receive([readOnly,selected[1]],selection:selection,refresh:refresh) == .open)
 
         let bounded = login()
         for _ in 0..<4 {

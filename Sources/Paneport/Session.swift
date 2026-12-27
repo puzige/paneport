@@ -265,7 +265,8 @@ extension MirrorInput {
         guard output != .desktop, let ch = channel else { return }
         releaseRetry?.cancel()
         releaseRetry = nil
-        if output == .windows, endpoint?.peerID != nil, mirrors.contains(where: { !$0.item.isChrome }) {
+        if output == .windows, endpoint?.peerID != nil,
+           mirrors.contains(where: { !$0.item.isChrome && !$0.board.viewOnly }) {
             // If a poll is in flight, the timer will call refresh again once
             // it completes. Retain this marker only until the next list.
             releasingNative = ch
@@ -318,7 +319,8 @@ extension MirrorInput {
             return
         }
         let selected = ids.compactMap { id in items.first { $0.id == id } }
-        guard selected.count == ids.count else {
+        guard selected.count == ids.count, items.filter({ ids.contains($0.id) }).count == ids.count,
+              selected.allSatisfy({ $0.viewOnly != true || (endpoint?.peerID != nil && !$0.isChrome) }) else {
             mappingFailed("窗口已变化，请重新选择。")
             return
         }
@@ -329,7 +331,7 @@ extension MirrorInput {
         let area = screen.visibleFrame
         onStatus?("正在打开所选窗口…")
         var select: [String: Any] = ["op": "select", "ids": ids, "width": Int(area.width), "height": Int(area.height)]
-        let useDirect = offeredInput && selected.allSatisfy(\.isChrome)
+        let useDirect = offeredInput && selected.allSatisfy { $0.isChrome && $0.viewOnly != true }
         if useDirect { select["directInput"] = true }
         selecting = ch
         ch.send(select) {
@@ -340,10 +342,7 @@ extension MirrorInput {
             self.selecting = nil
             guard reply.error == nil, let states = reply.states, states.map({ $0.id }) == ids,
                   Set(states.map({ $0.number })).count == ids.count,
-                  states.allSatisfy({ $0.number > 0 && $0.pid > 0 && $0.box.valid }),
-                  zip(selected, states).allSatisfy({ item, state in
-                      (item.number == nil || item.number == state.number) && (item.pid == nil || item.pid == state.pid)
-                  }) else {
+                  zip(selected, states).allSatisfy({ item, state in state.matches(item) }) else {
                 switch reply.error {
                 case "unavailable": self.mappingFailed("共享端的输入设置已变化，请重新选择窗口。")
                 case "focus": self.mappingFailed("远端窗口未能获得焦点。请在内嵌桌面检查是否有系统提示，再重新选择。")
@@ -364,22 +363,34 @@ extension MirrorInput {
                     self.mappingFailed("无法启动 Metal 显示，请重新打开应用。")
                     return
                 }
-                let size = state.box.rect.size
-                let x = states.count == 1 ? area.midX - size.width/2 :
-                    (self.mirrors.isEmpty ? area.minX : area.maxX - size.width)
-                let frame = NSRect(x: round(x), y: round(area.midY-size.height/2), width: size.width, height: size.height)
-                let window = MirrorWindow(contentRect: frame, styleMask: [.borderless, .miniaturizable],
+                let style: NSWindow.StyleMask = board.viewOnly
+                    ? [.titled, .closable, .miniaturizable] : [.borderless, .miniaturizable]
+                var size = state.box.rect.size
+                if board.viewOnly {
+                    // Fit locally without changing the dimensions requested from the feed.
+                    let frame = MirrorWindow.frameRect(forContentRect: NSRect(origin: .zero, size: size), styleMask: style)
+                    let scale = min(1, area.width / size.width, (area.height - (frame.height - size.height)) / size.height)
+                    size = NSSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+                }
+                let window = MirrorWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: style,
                                           backing: .buffered, defer: false, screen: screen)
+                var frame = window.frame
+                let x = states.count == 1 ? area.midX - frame.width/2 :
+                    (self.mirrors.isEmpty ? area.minX : area.maxX - frame.width)
+                frame.origin = NSPoint(x: round(x), y: round(area.midY-frame.height/2))
                 window.setFrame(frame, display: false)
-                window.title = item.title.isEmpty ? item.applicationName : item.title
+                let title = item.title.isEmpty ? item.applicationName : item.title
+                window.title = board.viewOnly ? "只读 · " + title : title
                 window.contentView = board
                 window.isOpaque = false
                 window.backgroundColor = .clear
                 window.hasShadow = true
                 window.isReleasedWhenClosed = false
-                window.acceptsMouseMovedEvents = true
-                window.minSize = NSSize(width: 540, height: 340)
-                window.maxSize = NSSize(width: 2048, height: states.count == 2 ? 956 : 960)
+                window.acceptsMouseMovedEvents = !board.viewOnly
+                if !board.viewOnly {
+                    window.minSize = NSSize(width: 540, height: 340)
+                    window.maxSize = NSSize(width: 2048, height: states.count == 2 ? 956 : 960)
+                }
                 window.delegate = self
                 window.makeFirstResponder(board)
                 self.mirrors.append(Mirror(item: item, window: window, board: board))
@@ -407,8 +418,8 @@ extension MirrorInput {
     func switchInput() {
         if let desktopView { desktopView.switchRemoteInputSource(nil); return }
         guard !directInput else { return }
-        guard let target = mirrors.first(where: { $0.board.canSend }) else {
-            onNotice?("请先激活一个远端窗口。")
+        guard let target = mirrors.first(where: { !$0.board.viewOnly && $0.board.canSend }) else {
+            onNotice?("请先点选可操作的窗口。")
             return
         }
         target.board.switchRemoteInputSource(nil)
@@ -428,7 +439,7 @@ extension MirrorInput {
     }
 
     func allowsInput(_ board: Board) -> Bool {
-        guard lastConfirmation >= menuAction, !switching, dropping == nil, resizing == nil, !refreshRequested,
+        guard !board.viewOnly, lastConfirmation >= menuAction, !switching, dropping == nil, resizing == nil, !refreshRequested,
               engine?.connectionState.isConnected == true, engine?.isHighPerformanceMode == true,
               mirrors.contains(where: { $0.board === board }) else { return false }
         if directInput {
@@ -439,7 +450,13 @@ extension MirrorInput {
     }
 
     func requestFocus(_ board: Board) {
-        guard !directInput, !adjusting, dropping == nil, mirrors.contains(where: { $0.board === board }) else { return }
+        guard !directInput, !adjusting, dropping == nil,
+              mirrors.contains(where: { $0.board === board }) else { return }
+        guard !board.viewOnly else {
+            // The user may have switched away before the next timer tick.
+            if focusID != nil { focusID = nil; switching = false }
+            return
+        }
         if switching || !board.remoteFocus || Date().timeIntervalSince(lastConfirmation) >= 0.6 {
             focusID = board.remoteID
             switching = true
@@ -635,7 +652,7 @@ extension MirrorInput {
                 guard let self else { return }
                 self.switching = false
                 guard self.apply(reply), let first = self.mirrors.first else { return }
-                first.window.maxSize = NSSize(width: 2048, height: 960)
+                if !first.board.viewOnly { first.window.maxSize = NSSize(width: 2048, height: 960) }
                 if !first.window.isMiniaturized { first.window.makeKeyAndOrderFront(nil) }
             }
         } else if !directInput, let id = focusID {
@@ -646,7 +663,8 @@ extension MirrorInput {
                 self.switching = self.focusID != nil
                 self.apply(reply)
             }
-        } else if let board = mirrors.first(where: { $0.board.desired != nil })?.board, let size = board.desired {
+        } else if let board = mirrors.first(where: { !$0.board.viewOnly && $0.board.desired != nil })?.board,
+                  let size = board.desired {
             board.desired = nil
             resizing = board.remoteID
             ch.send(["op": "size", "id": board.remoteID, "width": Int(size.width), "height": Int(size.height)]) {
@@ -654,7 +672,8 @@ extension MirrorInput {
                 self?.resizing = nil
                 self?.apply(reply)
             }
-        } else if let board = mirrors.first(where: { $0.board.offset != nil })?.board, let x = board.offset {
+        } else if let board = mirrors.first(where: { !$0.board.viewOnly && $0.board.offset != nil })?.board,
+                  let x = board.offset {
             board.offset = nil
             resizing = board.remoteID
             ch.send(["op": "pan", "id": board.remoteID, "x": x]) { [weak self] reply in
@@ -683,8 +702,8 @@ extension MirrorInput {
         }
         for (mirror, state) in zip(mirrors, states) {
             let board = mirror.board, window = mirror.window
-            guard state.id == board.remoteID, state.number == board.number, state.pid == board.pid, state.box.valid else {
-                mappingFailed("窗口位置或身份已变化，请重新选择。")
+            guard state.matches(mirror.item), state.number == board.number, state.pid == board.pid else {
+                mappingFailed("窗口或操作权限已变化，请重新选择。")
                 return false
             }
             guard window.backingScaleFactor == 2 else {
@@ -692,7 +711,7 @@ extension MirrorInput {
                 return false
             }
             board.configure(state)
-            if board.desired == nil, board.localAction == 0, board.bounds.size != board.box.size {
+            if !board.viewOnly, board.desired == nil, board.localAction == 0, board.bounds.size != board.box.size {
                 adjusting = true
                 let frame = NSRect(x: window.frame.minX, y: window.frame.maxY-board.box.height,
                                    width: board.box.width, height: board.box.height)
@@ -727,7 +746,7 @@ extension MirrorInput {
         guard !adjusting, let window = notification.object as? MirrorWindow,
               let board = window.contentView as? Board else { return }
         cancelHover(board)
-        guard let screen = window.screen, window.frame.width > 1920 else { return }
+        guard !board.viewOnly, let screen = window.screen, window.frame.width > 1920 else { return }
         let x = Int(max(1920-window.frame.width, min(0,window.frame.minX-screen.frame.minX)).rounded())
         if x != Int(board.box.minX) || resizing == board.remoteID {
             cancelInput(board)
@@ -738,7 +757,7 @@ extension MirrorInput {
     func windowDidResize(_ notification: Notification) {
         guard let window = notification.object as? MirrorWindow, let board = window.contentView as? Board else { return }
         board.drawableSize = CGSize(width: board.bounds.width*2, height: board.bounds.height*2)
-        if !adjusting {
+        if !board.viewOnly, !adjusting {
             cancelInput(board)
             cancelHover(board)
             board.desired = board.bounds.size

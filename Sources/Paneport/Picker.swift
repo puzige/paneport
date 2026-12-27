@@ -272,12 +272,15 @@ private struct ApplicationCard: View {
     var body: some View {
         let selected = Set(model.chosen) == Set(app.ids)
         let overflow = app.windows.count > Selection.limit
+        let readOnly = app.windows.filter { $0.viewOnly == true }.count
         Button { model.chooseApplication(app) } label: {
             VStack(spacing: 7) {
                 ApplicationBadge(bundleID: app.id, size: 64)
                 Text(app.name).font(.headline).lineLimit(1)
                 HStack(spacing: 4) {
                     Text("\(app.windows.count) 个窗口")
+                    if readOnly == app.windows.count { Text("· 只读") }
+                    else if readOnly > 0 { Text("· \(readOnly) 个只读") }
                     if overflow { Image(systemName:"chevron.right") }
                 }.font(.callout).foregroundStyle(.secondary)
             }
@@ -348,7 +351,13 @@ private struct WindowCard: View {
                 HStack(spacing:10) {
                     ApplicationBadge(bundleID:item.applicationID,size:31)
                     VStack(alignment:.leading,spacing:3) {
-                        Text(title).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                        HStack(spacing:6) {
+                            Text(title).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                            if item.viewOnly == true {
+                                Text("只读").font(.caption).fixedSize().padding(.horizontal,5).padding(.vertical,1)
+                                    .background(.quaternary,in:RoundedRectangle(cornerRadius:4))
+                            }
+                        }
                         Text("\(item.applicationName)   ·   \(String(item.width)) × \(String(item.height)) pt").font(.system(size:11)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:4)
@@ -362,8 +371,10 @@ private struct WindowCard: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover = $0 }
         .disabled(atLimit).opacity(atLimit ? 0.62 : 1)
-        .accessibilityLabel(title).accessibilityAddTraits(selected ? .isSelected : [])
-        .help(atLimit ? "请先取消选择一个窗口" : title)
+        .accessibilityLabel(item.viewOnly == true ? "只读，" + title : title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(atLimit ? "请先取消选择一个窗口" : item.viewOnly == true
+              ? "只能查看。若需操作，请检查共享端的辅助功能权限后刷新。" : title)
         .overlay(alignment:.topTrailing) {
             if model.device?.peerID != nil, item.number != nil, item.pid != nil {
                 Button { model.inspecting = item } label: {

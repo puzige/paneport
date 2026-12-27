@@ -179,14 +179,16 @@ import SwiftUI
         }
         for item in model.active {
             let label=item.title.isEmpty ? item.applicationName : String(item.title.prefix(42))
-            let row=add(label,#selector(reveal(_:)))
+            let row=add(item.viewOnly == true ? "只读 · " + label : label,#selector(reveal(_:)))
             row.representedObject=item.id
             row.image=NSImage(systemSymbolName:"macwindow",accessibilityDescription:nil)
             let close=add("停止透传此窗口",#selector(closeMirror(_:)))
             close.representedObject=item.id
             close.indentationLevel=1
         }
-        if (!model.active.isEmpty && !model.directInput) || model.stage == .desktop {
+        let canSwitchInput = !model.directInput && model.active.contains { $0.viewOnly != true }
+            && (NSApp.keyWindow?.contentView as? Board)?.viewOnly != true
+        if canSwitchInput || model.stage == .desktop {
             menu.addItem(.separator())
             _=add("切换远端输入法",#selector(switchInput))
         }

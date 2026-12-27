@@ -164,6 +164,15 @@ final class NativeWindows {
         return value
     }
 
+    private static func excluded(_ element: AXUIElement) -> Bool {
+        if let role = attribute(element, kAXRoleAttribute) as? String, role != kAXWindowRole { return true }
+        if let subrole = attribute(element, kAXSubroleAttribute) as? String,
+           [kAXDialogSubrole, kAXSystemDialogSubrole, kAXFloatingWindowSubrole].contains(subrole) { return true }
+        return attribute(element, kAXMinimizedAttribute) as? Bool == true ||
+            attribute(element, "AXFullScreen") as? Bool == true ||
+            attribute(element, kAXModalAttribute) as? Bool == true
+    }
+
     private static func normal(_ element: AXUIElement) -> Bool {
         guard attribute(element, kAXRoleAttribute) as? String == kAXWindowRole,
               attribute(element, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
@@ -185,12 +194,14 @@ final class NativeWindows {
         let element: AXUIElement
         let number: UInt32
         let original: CGRect
+        let exact: Bool
         var applied: CGRect?
         var pid: Int32 { app.processIdentifier }
         var id: String { identifier(pid, number) }
 
         init(_ app: NSRunningApplication, bundle: String, process: AXUIElement, element: AXUIElement,
-             number: UInt32, original: CGRect) {
+             number: UInt32, original: CGRect, exact: Bool) {
+            self.exact = exact
             self.app = app
             self.bundle = bundle
             self.process = process
@@ -202,8 +213,20 @@ final class NativeWindows {
         func resolve(_ rows: [Surface]) throws -> Surface {
             guard !app.isTerminated, app.bundleIdentifier == bundle, supports(bundle), AXIsProcessTrusted(),
                   normal(element), let rect = frame(element),
-                  let match = unique(rows, pid: pid, frame: rect),
-                  match.number == number else { throw Failure.changed }
+                  let match = rows.first(where: { $0.number == number && $0.pid == pid && $0.layer == 0 }),
+                  match.frame == rect else { throw Failure.changed }
+            if let live = WindowInventory.number(of: element) {
+                guard live == number else { throw Failure.changed }
+            } else {
+                // Never downgrade an exact binding. On older systems recheck
+                // both sides before allowing even a restore at the old bounds.
+                guard !exact, unique(rows, pid: pid, frame: rect)?.number == number,
+                      let siblings = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else {
+                    throw Failure.changed
+                }
+                let hits = siblings.filter { frame($0) == rect }
+                guard hits.count == 1, let hit = hits.first, CFEqual(hit, element) else { throw Failure.changed }
+            }
             return match
         }
 
@@ -249,8 +272,7 @@ final class NativeWindows {
         // Restore only the same retained AX object at our last applied frame.
         func restore() {
             guard let applied, !app.isTerminated, AXIsProcessTrusted(),
-                  frame(element) == applied, normal(element), let rows = try? stack(),
-                  unique(rows, pid: pid, frame: applied)?.number == number else { return }
+                  let current = try? resolve(stack()), current.frame == applied else { return }
             try? setFrame(original)
             try? settle()
         }
@@ -376,18 +398,65 @@ final class NativeWindows {
         ["x": Int(rect.minX), "y": Int(rect.minY), "width": Int(rect.width), "height": Int(rect.height)]
     }
 
-    private var catalog: [String: Window] = [:]
-    private var selected: [Window] = []
-    private var selectionOrder: [String] = []
+    private final class Entry {
+        let app: NSRunningApplication
+        let target: WindowInventory.Record
+        let token: String
+        let control: Window?
+        var id: String { identifier(target.pid, target.number) }
+        init(app: NSRunningApplication, target: WindowInventory.Record, token: String, control: Window?) {
+            self.app = app
+            self.target = target
+            self.token = token
+            self.control = control
+        }
 
-    private let discovery: () throws -> [Surface]
-    init(discovery: @escaping () throws -> [Surface] = NativeWindows.discoverableSurfaces) {
-        self.discovery = discovery
+        var live: Bool {
+            !app.isTerminated && !app.isHidden && app.bundleIdentifier == target.bundle &&
+                WindowInventory.instance(pid: target.pid) == token
+        }
+
+        func resolve(_ rows: [Surface]) throws -> Surface {
+            guard live else { throw Failure.changed }
+            if let control { return try control.resolve(rows) }
+            guard let match = rows.first(where: {
+                $0.pid == target.pid && $0.number == target.number && $0.layer == 0
+            }), match.frame.size == target.frame.size else { throw Failure.changed }
+            return match
+        }
+
+        func state(_ rows: [Surface]) throws -> Object {
+            guard live else { throw Failure.changed }
+            var state: Object
+            if let control {
+                state = try control.state(rows)
+            } else {
+                let match = try resolve(rows)
+                // No desktop coordinates or input grants for a view-only stream.
+                state = ["id": id, "number": match.number, "pid": match.pid, "viewOnly": true,
+                         "box": box(CGRect(origin:.zero, size:match.frame.size)),
+                         "active": false, "clear": false, "focus": false, "keyboard": false,
+                         "popups": [], "blocked": []]
+            }
+            state["bundleID"] = target.bundle
+            state["instance"] = token
+            return state
+        }
+
+        func restore() { if live { control?.restore() } }
     }
 
-    private static func discoverableSurfaces() throws -> [Surface] {
-        guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return [] }
-        return try stack()
+    private var catalog: [String: Entry] = [:]
+    private var selected: [Entry] = []
+    private var selectionOrder: [String] = []
+    private var browserListed = false
+    private let discovery: () throws -> [WindowInventory.Record]
+
+    init(discovery: @escaping () throws -> [WindowInventory.Record] = {
+        let snapshot = try WindowInventory.snapshot()
+        return try WindowInventory.ordered(snapshot, stack: NativeWindows.stack())
+    }) {
+        self.discovery = discovery
     }
 
     // Keep WindowServer's front-to-back ordering. Resolve each visible
@@ -401,37 +470,71 @@ final class NativeWindows {
         }
     }
 
-    private func list() throws -> [Object] {
-        let rows = try discovery()
-        var result = [Object]()
+    private func list(_ records: [WindowInventory.Record]) throws -> [Object] {
+        let native = records.filter { Self.supports($0.bundle) }
+        guard !native.isEmpty else { return [] }
+        let rows = try Self.stack()
+        let byPID = Dictionary(grouping: native, by: \.pid)
+        var items = [UInt32: Object]()
+        let trusted = AXIsProcessTrusted()
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
         for pid in Self.candidateProcesses(rows) {
-            guard let app = NSRunningApplication(processIdentifier: pid),
+            guard let peers = byPID[pid], let app = NSRunningApplication(processIdentifier: pid),
                   app.activationPolicy == .regular, !app.isHidden, !app.isTerminated,
+                  let token = WindowInventory.instance(pid: pid),
                   let bundle = app.bundleIdentifier, Self.supports(bundle) else { continue }
             let process = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(process, 0.1)
-            guard let windows = Self.attribute(process, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-            let framed = windows.compactMap { element -> (AXUIElement, CGRect)? in
-                AXUIElementSetMessagingTimeout(element, 0.1)
-                guard let frame = Self.frame(element) else { return nil }
-                return (element, frame)
+            AXUIElementSetMessagingTimeout(process, 0.08)
+            var elements: [AXUIElement] = []
+            if trusted, ProcessInfo.processInfo.systemUptime < deadline {
+                elements = Self.attribute(process, kAXWindowsAttribute) as? [AXUIElement] ?? []
             }
-            for (element, rect) in framed {
-                guard framed.filter({ $0.1 == rect }).count == 1,
-                      let target = Self.unique(rows, pid: pid, frame: rect),
-                      target.number > 0, Self.normal(element) else { continue }
-                let win = Window(app, bundle: bundle, process: process, element: element,
-                                 number: target.number, original: rect)
-                let title = Self.attribute(element, kAXTitleAttribute) as? String ?? ""
-                catalog[win.id] = win
-                result.append(["id": win.id, "number": target.number, "pid": pid,
-                               "width": Int(rect.width), "height": Int(rect.height),
-                               "appName": app.localizedName ?? bundle, "bundleID": bundle,
-                               "title": String(title.prefix(512))])
-                if result.count == 128 { return result }
+            let anchors = elements.map { element -> WindowInventory.Anchor in
+                AXUIElementSetMessagingTimeout(element, 0.06)
+                return .init(number: WindowInventory.number(of: element), frame: Self.frame(element))
+            }
+            for target in peers where target.bundle == bundle {
+                guard rows.contains(where: { $0.pid == pid && $0.number == target.number &&
+                    $0.layer == 0 && $0.frame == target.frame }),
+                    !WindowInventory.auxiliary(target, peers: peers, anchors: anchors) else { continue }
+                var control: Window?
+                if let index = WindowInventory.binding(target, anchors: anchors, stack: rows) {
+                    let element = elements[index]
+                    guard !Self.excluded(element) else { continue }
+                    if Self.normal(element) {
+                        control = Window(app, bundle: bundle, process: process, element: element,
+                                         number: target.number, original: target.frame,
+                                         exact: anchors[index].number != nil)
+                    }
+                }
+                let entry = Entry(app: app, target: target, token: token, control: control)
+                catalog[entry.id] = entry
+                items[target.number] = ["id": entry.id, "number": target.number, "pid": pid,
+                    "width": Int(target.frame.width), "height": Int(target.frame.height),
+                    "appName": app.localizedName ?? bundle, "bundleID": bundle, "title": target.title,
+                    "instance": token, "viewOnly": control == nil]
             }
         }
-        return result
+        return native.compactMap { items[$0.number] }
+    }
+
+    // JXA contributes normal-mode metadata, not an alternate capture inventory.
+    // A browser with denied automation, stale bounds or no binding contributes
+    // no rows and cannot suppress unrelated applications.
+    static func browserItems(_ data: Data, records: [WindowInventory.Record]) -> [Object] {
+        guard let response = try? JSONSerialization.jsonObject(with: data) as? Object,
+              response["error"] == nil, let items = response["items"] as? [Object] else { return [] }
+        var seen = Set<UInt32>()
+        return items.filter { item in
+            guard let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 32,
+                  id.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let pid = item["pid"] as? Int32, let number = item["number"] as? UInt32,
+                  let w = item["width"] as? Int, let h = item["height"] as? Int,
+                  records.contains(where: { $0.bundle == "com.google.Chrome" && $0.pid == pid &&
+                      $0.number == number && Int($0.frame.width) == w && Int($0.frame.height) == h })
+            else { return false }
+            return seen.insert(number).inserted
+        }
     }
 
     func release() {
@@ -447,12 +550,12 @@ final class NativeWindows {
         selectionOrder = ids
         let rows = try Self.stack()
         selected = try ids.filter { $0.hasPrefix("w") }.map { id in
-            guard let win = catalog[id], try win.resolve(rows).frame == win.original else { throw Failure.changed }
+            guard let win = catalog[id], try win.resolve(rows).frame == win.target.frame else { throw Failure.changed }
             return win
         }
         for (i, win) in selected.enumerated() {
-            try win.resize(width: min(width, Int(win.original.width)),
-                           height: min(height, Int(win.original.height)), offset: i * 8)
+            try win.control?.resize(width: min(width, Int(win.target.frame.width)),
+                                    height: min(height, Int(win.target.frame.height)), offset: i * 8)
         }
     }
 }
@@ -464,16 +567,22 @@ extension NativeWindows {
         let op = command.op
         if op == "list" || op == "release" {
             release()
-            let browser = try chrome(command.bytes)
-            guard op == "list" else { return browser }
-            let native = try list()
-            guard !native.isEmpty else { return browser }
-            var reply = try JSONSerialization.jsonObject(with: browser) as? Object ?? [:]
-            // Denied Chrome automation must not suppress other AX applications.
-            let items = reply["items"] as? [Object] ?? []
-            reply["items"] = items + native
-            reply["error"] = nil
-            return try JSONSerialization.data(withJSONObject: reply)
+            if op == "release" {
+                if browserListed { _ = try chrome(command.bytes) }
+                browserListed = false
+                return Data(#"{"done":true}"#.utf8)
+            }
+            let records = try discovery()
+            var items = try list(records)
+            let hasChrome = records.contains { $0.bundle == "com.google.Chrome" }
+            if browserListed && !hasChrome { _ = try? chrome(Data("{\"op\":\"release\"}\n".utf8)) }
+            browserListed = hasChrome
+            if hasChrome, let data = try? chrome(command.bytes) {
+                items += Self.browserItems(data, records: records)
+            }
+            let byNumber = Dictionary(grouping: items) { $0["number"] as? UInt32 }
+            let ordered = records.compactMap { byNumber[$0.number]?.first }.prefix(128)
+            return try JSONSerialization.data(withJSONObject: ["items": Array(ordered)])
         }
         guard !selected.isEmpty || (op == "select" && command.ids.contains(where: { $0.hasPrefix("w") })) else {
             return try chrome(command.bytes)
@@ -498,7 +607,7 @@ extension NativeWindows {
             }
             browserCommand = request
             browserCommand["ids"] = browserIDs
-            focus = selected.first(where: { $0.id == selectionOrder.first })
+            focus = selected.first(where: { $0.id == selectionOrder.first })?.control
         case "drop":
             guard let id else { throw Failure.invalid }
             selectionOrder.removeAll(where: { $0 == id })
@@ -510,13 +619,14 @@ extension NativeWindows {
                 // The browser owns only one slot in a mixed pair.
                 _ = try chrome(Data("{\"op\":\"release\"}\n".utf8))
             }
-            focus = selected.first
+            focus = selected.first?.control
         case "poll": break
         default:
             if let nativeTarget {
-                if op == "focus" { focus = nativeTarget }
+                guard nativeTarget.live, let control = nativeTarget.control else { throw Failure.invalid }
+                if op == "focus" { focus = control }
                 if op == "size", let w = request["width"] as? Int, let h = request["height"] as? Int {
-                    try nativeTarget.resize(width: w, height: h, offset: selected.first === nativeTarget ? 0 : 8)
+                    try control.resize(width: w, height: h, offset: selected.first === nativeTarget ? 0 : 8)
                 }
                 // Native windows never exceed the 1920-point virtual display.
             } else { browserCommand = request }

@@ -7,6 +7,7 @@ import rootshellVNC
     let remoteID: String
     let number: UInt32
     let pid: Int32
+    let viewOnly: Bool
     private weak var owner: Session?
     private let session: VNCSession
     private let feed: WindowFeed
@@ -38,11 +39,12 @@ import rootshellVNC
         self.remoteID = state.id
         self.number = state.number
         self.pid = state.pid
+        self.viewOnly = state.viewOnly == true
         self.owner = owner
         self.session = session
         self.feed = WindowFeed(endpoint: endpoint)
         self.presenter = PopupPresenter(endpoint)
-        self.composer = owner.directInput ? InputComposer() : nil
+        self.composer = owner.directInput && state.viewOnly != true ? InputComposer() : nil
         self.ci = CIContext(mtlDevice: gpu, options: [.cacheIntermediates: false])
         self.queue = queue
         super.init(frame: NSRect(origin: .zero, size: state.box.rect.size), device: gpu)
@@ -51,9 +53,11 @@ import rootshellVNC
         framebufferOnly = false
         autoResizeDrawable = false
         colorPixelFormat = .bgra8Unorm
-        layer?.cornerRadius = 11
-        layer?.masksToBounds = true
-        addToolTip(Self.controls, owner: self, userData: nil)
+        if !viewOnly {
+            layer?.cornerRadius = 11
+            layer?.masksToBounds = true
+            addToolTip(Self.controls, owner: self, userData: nil)
+        }
         composer?.commit = { [weak self] text in self?.commitText(text) }
         composer?.display = { [weak self] text in
             guard let self else { return }
@@ -114,6 +118,8 @@ import rootshellVNC
             startDue = Date().addingTimeInterval(initial ? 0 : 0.14)
         }
         box = state.box.rect
+        ready = true
+        guard !viewOnly else { return }
         let next = PopupLayout(state)
         remoteFocus = next.active
         if !remoteFocus || (pressed != nil && layoutState?.popups != next.popups) {
@@ -122,7 +128,6 @@ import rootshellVNC
         layoutState = next
         presenter.update(next, board: self)
         if !directInput, lastCursorImage != nil || session.remoteCursor != nil { updateRemoteCursor() }
-        ready = true
     }
     func resignInput() {
         resetDirectInput()
@@ -145,7 +150,6 @@ import rootshellVNC
             id: number, pid: pid, width: width, height: height,
             onFrame: { [weak self] pixel in
                 guard let self, self.ready else { return }
-                self.waitingSince = .distantFuture
                 self.show(pixel)
             }, onFailure: { [weak self] in self?.retry() })
     }
@@ -153,6 +157,7 @@ import rootshellVNC
         resetDirectInput()
         presenter.stop()
         feed.stop()
+        if viewOnly { last = nil }
         enabled = false
         waitingSince = .distantFuture
         attempts += 1
@@ -173,6 +178,8 @@ import rootshellVNC
         let img = CIImage(cvPixelBuffer: b)
         let roi = img.extent
         guard !roi.isEmpty, drawable.texture.width > 0, drawable.texture.height > 0 else { return }
+        let matchesStream = roi.width == streamSize.width * 2 && roi.height == streamSize.height * 2
+        guard matchesStream || (redraw && !viewOnly) else { return }
         last = b
         let scale = CGAffineTransform(
             scaleX: CGFloat(drawable.texture.width) / roi.width,
@@ -183,9 +190,8 @@ import rootshellVNC
             colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
         cmd.present(drawable)
         cmd.commit()
-        if !redraw && !enabled && roi.size == drawableSize && roi.width == streamSize.width * 2
-            && roi.height == streamSize.height * 2
-        {
+        if !redraw { waitingSince = .distantFuture }
+        if !viewOnly && !redraw && !enabled && roi.size == drawableSize {
             enabled = true
             confirmedInputState()
         }
@@ -242,7 +248,7 @@ import rootshellVNC
     var remoteFocus = false
     var desired: CGSize?
     var canSend: Bool {
-        enabled && (directInput ? NSApp.isActive && window?.firstResponder === self : remoteFocus)
+        !viewOnly && enabled && (directInput ? NSApp.isActive && window?.firstResponder === self : remoteFocus)
             && desired == nil && offset == nil && bounds.size == box.size
             && window?.isKeyWindow == true && owner?.allowsInput(self) == true
     }
@@ -398,6 +404,7 @@ import rootshellVNC
     }
     override func resetCursorRects() {
         super.resetCursorRects()
+        guard !viewOnly else { return }
         for x in [CGFloat(0), bounds.width - 6] {
             addCursorRect(NSRect(x: x, y: 0, width: 6, height: bounds.height), cursor: .resizeLeftRight)
         }
@@ -406,7 +413,7 @@ import rootshellVNC
         }
     }
     func zoomLocal() {
-        guard let w = window, let screen = w.screen else { return }
+        guard !viewOnly, let w = window, let screen = w.screen else { return }
         if let back = zoomBack {
             zoomBack = nil
             w.setFrame(back, display: true)
@@ -422,6 +429,11 @@ import rootshellVNC
         }
     }
     override func mouseDown(with e: NSEvent) {
+        if viewOnly {
+            window?.makeKeyAndOrderFront(nil)
+            window?.performDrag(with: e)
+            return
+        }
         endHover()
         releaseButtons()
         click = nil
@@ -501,6 +513,7 @@ import rootshellVNC
         controlMenu().popUp(positioning: nil, at: NSPoint(x: 10, y: 34), in: self)
     }
     override func rightMouseDown(with e: NSEvent) {
+        guard !viewOnly else { return }
         endHover()
         click = nil
         if Self.controls.contains(convert(e.locationInWindow, from: nil)) {
@@ -514,6 +527,7 @@ import rootshellVNC
     override func rightMouseUp(with e: NSEvent) { releaseButtons(e) }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        guard !viewOnly else { return }
         if let hoverArea { removeTrackingArea(hoverArea) }
         // Track both input routes. The foreground route uses the VNC cursor shape.
         let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInActiveApp,
@@ -649,6 +663,7 @@ import rootshellVNC
     // A scoped, content-free description for assistive tools. A connected
     // video feed alone does not mean the window is safe to type into.
     var inputStatus: String {
+        if viewOnly { return last == nil ? "正在同步只读画面" : "只读" }
         if !ready || !enabled || desired != nil || offset != nil { return "正在同步窗口画面" }
         if window?.isKeyWindow != true { return "点选窗口以操作" }
         if window?.firstResponder !== self { return "窗口尚未获得键盘焦点" }
@@ -661,7 +676,7 @@ import rootshellVNC
     func tap(_ k: UInt32, _ mods: [UInt32] = []) {
         // Permit Esc to dismiss a confirmed Chrome menu even if its frame
         // couldn't be captured. Don't type into an unseen dialog.
-        guard !directInput else { return }
+        guard !viewOnly, !directInput else { return }
         guard canSend else { waitForInput(); return }
         guard canType || (k == 0xff1b && mods.isEmpty && hasPopups) else {
             showInputHint(inputStatus)
@@ -679,7 +694,7 @@ import rootshellVNC
         tap(32, [0xffe3])
     }
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard window?.firstResponder === self, !(e.keyCode == 31 && e.modifierFlags.contains(.shift)),
+        guard !viewOnly, window?.firstResponder === self, !(e.keyCode == 31 && e.modifierFlags.contains(.shift)),
             e.modifierFlags.contains(.command),
             RemoteKeys.chord(e) != nil
         else { return false }
@@ -687,6 +702,7 @@ import rootshellVNC
         return true
     }
     override func keyDown(with e: NSEvent) {
+        guard !viewOnly else { return }
         if let composer {
             guard canSend else { waitForInput(); return }
             guard !popupBlocked else { inputFailed("请在内嵌桌面操作弹窗。"); return }

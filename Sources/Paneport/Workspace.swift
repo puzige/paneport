@@ -701,7 +701,7 @@ import Network
                 session.open(ids: pending.ids)
                 return
             }
-            notice = "远端窗口已变化，请重新选择。"
+            notice = "远端窗口或操作权限已变化，请重新选择。"
         }
         items = catalog
         changed()

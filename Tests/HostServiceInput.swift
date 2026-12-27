@@ -111,7 +111,7 @@ extension HostTests {
 
     @MainActor static func inputService() async throws {
         var sinks = [TestInput]()
-        let server = HostService(makeController: { NativeWindows(discovery: { [] }) }, makeInput: {
+        let server = HostService(makeController: { NativeWindows(discovery: { WindowInventory.mockChrome }) }, makeInput: {
             let sink = TestInput()
             sinks.append(sink)
             return sink

@@ -2,6 +2,7 @@ import Foundation
 import CoreVideo
 import CoreGraphics
 import ImageIO
+import os
 
 // Decode every dependent frame, but keep only the newest output while the UI
 // thread is painting. One mailbox per stream, never shared across restarts.
@@ -110,6 +111,7 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
         let mailbox = LatestPixel()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let decoder = AVCDecoder()
+            var decoded = 0
             defer {
                 p.close()
                 DispatchQueue.main.async { [weak self] in
@@ -125,6 +127,15 @@ private func readStill(_ handle: FileHandle, width: Int, height: Int) throws -> 
                     guard count > 0, count <= 16_000_000 else { return }
                     let pixel = try autoreleasepool { try decoder.decodePixel(readExactly(count, input)) }
                     guard CVPixelBufferGetWidth(pixel) == width, CVPixelBufferGetHeight(pixel) == height else { return }
+                    // Distinguish a decoded stream from a stale still during diagnostics.
+                    // Never include titles, peer identifiers or image data.
+                    if decoded < 5 {
+                        decoded += 1
+                        if decoded == 1 || decoded == 5 {
+                            Logger(subsystem: "io.paneport", category: "WindowFeed")
+                                .debug("Decoded frame \(decoded, privacy: .public) at \(width, privacy: .public)x\(height, privacy: .public)")
+                        }
+                    }
                     if mailbox.offer(pixel) {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.video === p, let latest = mailbox.take() else { return }

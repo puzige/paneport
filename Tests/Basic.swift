@@ -61,6 +61,42 @@ import AppKit
         precondition(!ApplicationGroup.unchanged([edit], in: [replacement], wholeApps: false))
         precondition(!ApplicationGroup.unchanged([edit], in: [edit, edit], wholeApps: false))
         precondition(ApplicationGroup.unchanged([chrome], in: catalog, wholeApps: true))
+        var readOnly = edit
+        readOnly.viewOnly = true
+        readOnly.instance = "process-a"
+        var interactive = readOnly
+        interactive.viewOnly = false
+        var relaunched = readOnly
+        relaunched.instance = "process-b"
+        for whole in [false, true] {
+            precondition(!ApplicationGroup.unchanged([readOnly], in: [interactive], wholeApps: whole))
+            precondition(!ApplicationGroup.unchanged([interactive], in: [readOnly], wholeApps: whole))
+            precondition(!ApplicationGroup.unchanged([readOnly], in: [relaunched], wholeApps: whole))
+        }
+        func passive(_ width: Int = 720, _ height: Int = 480, x: Int = 0, y: Int = 0,
+                     id: String = "w28-300", clear: Bool = false, focus: Bool = false,
+                     active: Bool? = false, keyboard: Bool? = false, popups: [RemotePopup]? = [],
+                     blocked: [RemoteBox]? = []) -> RemoteWindow {
+            RemoteWindow(id: id, box: RemoteBox(x:x,y:y,width:width,height:height), clear:clear,
+                         focus:focus,active:active,keyboard:keyboard,popups:popups,blocked:blocked,
+                         number:300,pid:28,viewOnly:true,bundleID:edit.bundleID,instance:"process-a")
+        }
+        precondition(passive().matches(readOnly) && !passive().matches(interactive))
+        precondition(!passive().matches(relaunched) && !passive(721).matches(readOnly))
+        var anonymous = readOnly, missingToken = passive()
+        anonymous.instance = nil
+        missingToken.instance = nil
+        precondition(!missingToken.matches(anonymous))
+        precondition(passive(80,80).validForDisplay && passive(4096,80).validForDisplay)
+        precondition(passive(80,4096).validForDisplay && passive(2500,2000).validForDisplay)
+        let box = RemoteBox(x:0,y:0,width:80,height:80)
+        for bad in [passive(79), passive(80,79), passive(4097), passive(80,4097), passive(2501,2000),
+                    passive(Int.max,Int.max), passive(x:1), passive(y:1), passive(id:"4"), passive(id:"w28-301"),
+                    passive(clear:true), passive(focus:true), passive(active:true), passive(active:nil),
+                    passive(keyboard:true), passive(keyboard:nil), passive(popups:nil), passive(blocked:nil),
+                    passive(popups:[RemotePopup(number:1,box:box,layer:1)]), passive(blocked:[box])] {
+            precondition(!bad.validForDisplay && !PopupLayout(bad).active)
+        }
         print("Application grouping, snapshot revalidation and replaced-window rejection passed")
         precondition(RemoteBox(x:0,y:30,width:1440,height:880).valid)
         precondition(!RemoteBox(x:-20,y:30,width:1440,height:880).valid)

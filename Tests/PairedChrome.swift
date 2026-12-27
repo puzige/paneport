@@ -60,6 +60,7 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
     }
 
     static func main() async throws {
+        try WindowInventory.testInventory()
         signal(SIGPIPE, SIG_IGN)
         UserDefaults.standard.register(defaults: ["directInputEnabled":false])
         DispatchQueue.global().asyncAfter(deadline:.now()+35) {
@@ -72,7 +73,7 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         var allowed = false
         let server = DeviceCenter(defaults: stores[0], identity: try .ephemeral(), port: .any,
                                   announce: false, captureAuthorized: { allowed },
-                                  host: HostService(makeController: { NativeWindows(discovery: { [] }) }))
+                                  host: HostService(makeController: { NativeWindows(discovery: { WindowInventory.mockChrome }) }))
         server.setSharing(true)
         defer { server.stop() }
         try await wait { server.sharing }
