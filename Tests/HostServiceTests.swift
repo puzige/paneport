@@ -88,6 +88,9 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
         try await stalledAutomation()
         try inputScope()
         try await inputService()
+        try nativeInputScope()
+        try await nativeInputService()
+        try await nativeSwitchRace()
         let service = HostService(makeController: { NativeWindows(discovery: { WindowInventory.mockChrome }) })
         func open(_ kind: String, _ number: UInt32, _ pid: Int32 = 17, _ peer: String = "A") throws -> LocalChannel {
             try service.open(peer:peer, kind:kind, number:number, pid:pid)
@@ -376,6 +379,85 @@ private final class SyntheticNativeController: WindowController {
     }
 }
 
+// Stop the relay after routing but before an AX write. Simulate both the
+// pending change and the layout restore attempted on control-pipe EOF.
+private final class PausedForeground: WindowController, @unchecked Sendable {
+    let started = DispatchSemaphore(value:0)
+    let resume = DispatchSemaphore(value:0)
+    let released = DispatchSemaphore(value:0)
+    let mutated = DispatchSemaphore(value:0)
+    let operation: String
+    private let controller = SyntheticNativeController()
+    private var grant: NativeWindows.ForegroundGrant? // Serial relay only.
+
+    init(_ operation: String) { self.operation = operation }
+
+    func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
+        if command.op == "select" {
+            grant = command.foreground
+            precondition(grant != nil)
+        }
+        if command.op == operation {
+            started.signal()
+            precondition(resume.wait(timeout:.now() + 4) == .success)
+            try grant!.perform { mutated.signal(); return .success }
+        }
+        return try controller.process(command,chrome:chrome)
+    }
+
+    func release() {
+        try? grant?.perform { mutated.signal(); return .success }
+        released.signal()
+    }
+}
+
+extension HostTests {
+    private static func signalled(_ semaphore: DispatchSemaphore) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: semaphore.wait(timeout:.now() + 2) == .success)
+            }
+        }
+    }
+
+    @MainActor static func nativeSwitchRace() async throws {
+        func enable(_ value: Bool) {
+            UserDefaults.standard.register(defaults:["nativeInputEnabled":value])
+        }
+        let initial = NativeWindows.ForegroundGrant()
+        try initial.perform { .success }
+        enable(true)
+        precondition((try? initial.perform { preconditionFailure("Ignored the live preference") }) == nil)
+        enable(false)
+        let select = #"{"op":"select","ids":["w77-201"],"width":900,"height":600}"#
+        for (op, message) in [
+            ("select",select),
+            ("focus",#"{"op":"focus","id":"w77-201"}"#),
+            ("size",#"{"op":"size","id":"w77-201","width":900,"height":600}"#)
+        ] {
+            let controller = PausedForeground(op)
+            let service = HostService(makeController: { controller })
+            defer { service.stop() }
+            let channel = try service.open(peer:"N",kind:"control",number:0,pid:0)
+            try await send(#"{"op":"list"}"#,to:channel)
+            if op != "select" { try await send(select,to:channel) }
+            try channel.write!.write(contentsOf:Data((message + "\n").utf8))
+            let started = await signalled(controller.started)
+            precondition(started)
+            service.nativeInputWillChange()
+            enable(true)
+            service.nativeInputWillChange()
+            enable(false)
+            controller.resume.signal()
+            let released = await signalled(controller.released)
+            precondition(released)
+            let end = try await next(channel)
+            precondition(end.isEmpty && controller.mutated.wait(timeout:.now()) == .timedOut)
+        }
+        print("Native mode switch cancels pending select, focus, resize and stale restore passed")
+    }
+}
+
 // Leave the mock awaiting a newline. A timed-out process must be abandoned,
 // with neither a retry nor a stray reply leaking into the next operation.
 private final class StalledAutomationController: WindowController {
@@ -418,13 +500,6 @@ extension HostTests {
         let retry = try await send(#"{"op":"list"}"#,to:channel)
         precondition(retry.items?.map(\.id) == ["1", "2"])
         let started = DispatchSemaphore(value:0), released = DispatchSemaphore(value:0)
-        func signalled(_ semaphore: DispatchSemaphore) async -> Bool {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global().async {
-                    continuation.resume(returning: semaphore.wait(timeout:.now() + 2) == .success)
-                }
-            }
-        }
         let cancelled = HostService(makeController: { StalledAutomationController(cancelling:(started,released)) })
         let blocked = try cancelled.open(peer:"N",kind:"control",number:0,pid:0)
         try blocked.write!.write(contentsOf:Data("{\"op\":\"list\"}\n".utf8))

@@ -137,6 +137,7 @@ struct PairingPrompt {
     }
 
     func revokeBackgroundInput() { host.revokeInput() }
+    func nativeInputWillChange() { host.nativeInputWillChange() }
 
     func refreshPermissions() { captureAllowed = CGPreflightScreenCaptureAccess() }
     func requestCapture() {

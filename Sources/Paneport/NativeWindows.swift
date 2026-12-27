@@ -1,11 +1,29 @@
 import AppKit
 import ApplicationServices
+import os
 
 /// One instance per control pipe, confined to the serial relay worker. The
 /// browser controller remains the sole authority for normal Chrome windows.
 final class NativeWindows {
     typealias Object = [String: Any]
     enum Failure: Error { case changed, invalid }
+
+    // The relay can be partway through selection or EOF cleanup when the
+    // host changes mode. Serialize one AX write at a time with that change.
+    // A quick on/off must never revive a worker's old foreground permission.
+    struct ForegroundGrant {
+        private static let generation = OSAllocatedUnfairLock(initialState: UInt64(0))
+        private let issued = generation.withLock { $0 }
+
+        static func invalidate() { generation.withLock { $0 &+= 1 } }
+
+        func perform(_ write: () -> AXError) throws {
+            try Self.generation.withLockUnchecked { current in
+                guard current == issued, !UserDefaults.standard.bool(forKey: "nativeInputEnabled"),
+                      write() == .success else { throw Failure.changed }
+            }
+        }
+    }
 
     // Discovery is based on live ordinary windows, never a saved list of
     // applications. Keep the dedicated Chrome path and sensitive system UI
@@ -195,6 +213,7 @@ final class NativeWindows {
         let number: UInt32
         let original: CGRect
         let exact: Bool
+        var foreground: ForegroundGrant?
         var applied: CGRect?
         var pid: Int32 { app.processIdentifier }
         var id: String { identifier(pid, number) }
@@ -241,15 +260,15 @@ final class NativeWindows {
         }
 
         func focus() throws {
+            guard let foreground else { throw Failure.changed }
             _ = try resolve(stack())
             if focused { return }
             if !frontmost {
-                guard AXUIElementSetAttributeValue(process, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
-                else { throw Failure.changed }
+                try foreground.perform {
+                    AXUIElementSetAttributeValue(process, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                }
             }
-            guard AXUIElementPerformAction(element, kAXRaiseAction as CFString) == .success else {
-                throw Failure.changed
-            }
+            try foreground.perform { AXUIElementPerformAction(element, kAXRaiseAction as CFString) }
             for _ in 0..<8 {
                 if focused { return }
                 Thread.sleep(forTimeInterval: 0.025)
@@ -273,24 +292,23 @@ final class NativeWindows {
         func restore() {
             guard let applied, !app.isTerminated, AXIsProcessTrusted(),
                   let current = try? resolve(stack()), current.frame == applied else { return }
-            try? setFrame(original)
+            // A mode change suppresses even the old foreground layout restore.
+            guard (try? setFrame(original)) != nil else { return }
             try? settle()
         }
 
         private func setFrame(_ rect: CGRect) throws {
             var point = rect.origin, size = rect.size
-            guard let p = AXValueCreate(.cgPoint, &point), let s = AXValueCreate(.cgSize, &size) else {
+            guard let foreground, let p = AXValueCreate(.cgPoint, &point), let s = AXValueCreate(.cgSize, &size) else {
                 throw Failure.changed
             }
             defer { applied = frame(element) }
             guard let current = frame(element) else { throw Failure.changed }
-            if current.size != size,
-               AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, s) != .success {
-                throw Failure.changed
+            if current.size != size {
+                try foreground.perform { AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, s) }
             }
-            if frame(element)?.origin != point,
-               AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, p) != .success {
-                throw Failure.changed
+            if frame(element)?.origin != point {
+                try foreground.perform { AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, p) }
             }
         }
 
@@ -425,10 +443,16 @@ final class NativeWindows {
             return match
         }
 
-        func state(_ rows: [Surface]) throws -> Object {
+        func state(_ rows: [Surface], background: Bool) throws -> Object {
             guard live else { throw Failure.changed }
             var state: Object
-            if let control {
+            if let control, background {
+                let match = try control.resolve(rows)
+                guard match.frame == target.frame, control.exact else { throw Failure.changed }
+                state = ["id": id, "number": match.number, "pid": match.pid, "nativeInput": true,
+                         "box": box(match.frame), "active": false, "clear": false,
+                         "focus": false, "keyboard": false, "popups": [], "blocked": []]
+            } else if let control {
                 state = try control.state(rows)
             } else {
                 let match = try resolve(rows)
@@ -448,6 +472,7 @@ final class NativeWindows {
 
     private var catalog: [String: Entry] = [:]
     private var selected: [Entry] = []
+    private var background = false
     private var selectionOrder: [String] = []
     private var browserListed = false
     private let allowControl: Bool
@@ -472,7 +497,7 @@ final class NativeWindows {
         }
     }
 
-    private func list(_ records: [WindowInventory.Record]) throws -> [Object] {
+    private func list(_ records: [WindowInventory.Record], nativeInput: Bool) throws -> [Object] {
         let native = records.filter { Self.supports($0.bundle) }
         guard !native.isEmpty else { return [] }
         let rows = try Self.stack()
@@ -503,7 +528,7 @@ final class NativeWindows {
                 var control: Window?
                 if let index = WindowInventory.binding(target, anchors: anchors, stack: rows) {
                     let element = elements[index]
-                    if Self.normal(element) {
+                    if Self.normal(element), !nativeInput || anchors[index].number == target.number {
                         control = Window(app, bundle: bundle, process: process, element: element,
                                          number: target.number, original: target.frame,
                                          exact: anchors[index].number != nil)
@@ -540,13 +565,14 @@ final class NativeWindows {
     }
 
     func release() {
-        for window in selected { window.restore() }
+        if !background { for window in selected { window.restore() } }
+        background = false
         selected.removeAll()
         selectionOrder.removeAll()
         catalog.removeAll()
     }
 
-    private func select(_ ids: [String], request: Object) throws {
+    private func select(_ ids: [String], request: Object, foreground: ForegroundGrant?) throws {
         guard selected.isEmpty, let width = request["width"] as? Int,
               let height = request["height"] as? Int else { throw Failure.invalid }
         selectionOrder = ids
@@ -555,7 +581,9 @@ final class NativeWindows {
             guard let win = catalog[id], try win.resolve(rows).frame == win.target.frame else { throw Failure.changed }
             return win
         }
+        if background { return }
         for (i, win) in selected.enumerated() {
+            win.control?.foreground = foreground
             try win.control?.resize(width: min(width, Int(win.target.frame.width)),
                                     height: min(height, Int(win.target.frame.height)), offset: i * 8)
         }
@@ -575,7 +603,7 @@ extension NativeWindows {
                 return Data(#"{"done":true}"#.utf8)
             }
             let records = try discovery()
-            var items = try list(records)
+            var items = try list(records, nativeInput: command.nativeInput)
             let hasChrome = records.contains { $0.bundle == "com.google.Chrome" }
             if browserListed && !hasChrome { _ = try? chrome(Data("{\"op\":\"release\"}\n".utf8)) }
             browserListed = hasChrome
@@ -595,12 +623,19 @@ extension NativeWindows {
         }
         let id = request["id"] as? String
         let browserIDs = command.ids.filter { !$0.hasPrefix("w") }
+        if op == "select" {
+            guard selected.isEmpty else { throw Failure.invalid }
+            background = command.nativeInput
+        }
+        guard background == command.nativeInput,
+              !background || (browserIDs.isEmpty && ["select", "poll", "drop"].contains(op))
+        else { throw Failure.invalid }
         let nativeTarget = selected.first(where: { $0.id == id })
         var browserCommand: Object = ["op":"poll"]
         var focus: Window?
         switch op {
         case "select":
-            do { try select(command.ids, request: request) }
+            do { try select(command.ids, request: request, foreground: command.foreground) }
             catch Failure.changed {
                 // A reconfiguration may invalidate a catalog immediately after
                 // login. Revoke this selection and let the client ask afresh.
@@ -609,19 +644,19 @@ extension NativeWindows {
             }
             browserCommand = request
             browserCommand["ids"] = browserIDs
-            focus = selected.first(where: { $0.id == selectionOrder.first })?.control
+            if !background { focus = selected.first(where: { $0.id == selectionOrder.first })?.control }
         case "drop":
             guard let id else { throw Failure.invalid }
             selectionOrder.removeAll(where: { $0 == id })
             if let nativeTarget {
-                nativeTarget.restore()
+                if !background { nativeTarget.restore() }
                 selected.removeAll(where: { $0.id == id })
                 if let remaining = browserIDs.first { browserCommand = ["op":"focus","id":remaining] }
             } else {
                 // The browser owns only one slot in a mixed pair.
                 _ = try chrome(Data("{\"op\":\"release\"}\n".utf8))
             }
-            focus = selected.first?.control
+            if !background { focus = selected.first?.control }
         case "poll": break
         default:
             if let nativeTarget {
@@ -651,7 +686,7 @@ extension NativeWindows {
         }
         if op == "select" || op == "size" { Thread.sleep(forTimeInterval: 0.05) }
         let rows = try Self.stack()
-        states.append(contentsOf: try selected.map { try $0.state(rows) })
+        states.append(contentsOf: try selected.map { try $0.state(rows, background: background) })
         guard states.count == selectionOrder.count,
               states.filter({ $0["active"] as? Bool == true }).count <= 1 else { throw Failure.changed }
         let ordered = try selectionOrder.map { id in

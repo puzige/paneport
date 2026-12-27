@@ -15,6 +15,8 @@ import rootshellVNC
     private var layoutState: PopupLayout?
     private let composer: InputComposer?
     private var directInput: Bool { composer != nil }
+    private let nativeInput: Bool
+    private var scrolling = false
     private var popupBlocked = true
     private var click: (point: NSPoint, count: Int, mods: Int)?
     private var clicked = false
@@ -40,6 +42,7 @@ import rootshellVNC
         self.number = state.number
         self.pid = state.pid
         self.viewOnly = state.viewOnly == true
+        self.nativeInput = owner.nativeInput && state.viewOnly != true
         self.owner = owner
         self.session = session
         self.feed = WindowFeed(endpoint: endpoint)
@@ -53,7 +56,7 @@ import rootshellVNC
         framebufferOnly = false
         autoResizeDrawable = false
         colorPixelFormat = .bgra8Unorm
-        if !viewOnly {
+        if !viewOnly && !nativeInput {
             layer?.cornerRadius = 11
             layer?.masksToBounds = true
             addToolTip(Self.controls, owner: self, userData: nil)
@@ -119,7 +122,7 @@ import rootshellVNC
         }
         box = state.box.rect
         ready = true
-        guard !viewOnly else { return }
+        guard !viewOnly, !nativeInput else { return }
         let next = PopupLayout(state)
         remoteFocus = next.active
         if !remoteFocus || (pressed != nil && layoutState?.popups != next.popups) {
@@ -157,7 +160,7 @@ import rootshellVNC
         resetDirectInput()
         presenter.stop()
         feed.stop()
-        if viewOnly { last = nil }
+        if viewOnly || nativeInput { last = nil }
         enabled = false
         waitingSince = .distantFuture
         attempts += 1
@@ -179,7 +182,7 @@ import rootshellVNC
         let roi = img.extent
         guard !roi.isEmpty, drawable.texture.width > 0, drawable.texture.height > 0 else { return }
         let matchesStream = roi.width == streamSize.width * 2 && roi.height == streamSize.height * 2
-        guard matchesStream || (redraw && !viewOnly) else { return }
+        guard matchesStream || (redraw && !viewOnly && !nativeInput) else { return }
         last = b
         let scale = CGAffineTransform(
             scaleX: CGFloat(drawable.texture.width) / roi.width,
@@ -191,7 +194,7 @@ import rootshellVNC
         cmd.present(drawable)
         cmd.commit()
         if !redraw { waitingSince = .distantFuture }
-        if !viewOnly && !redraw && !enabled && roi.size == drawableSize {
+        if !viewOnly && !redraw && !enabled && (nativeInput || roi.size == drawableSize) {
             enabled = true
             confirmedInputState()
         }
@@ -249,22 +252,26 @@ import rootshellVNC
     var desired: CGSize?
     var canSend: Bool {
         !viewOnly && enabled && (directInput ? NSApp.isActive && window?.firstResponder === self : remoteFocus)
-            && desired == nil && offset == nil && bounds.size == box.size
+            && desired == nil && offset == nil && (nativeInput || bounds.size == box.size)
             && window?.isKeyWindow == true && owner?.allowsInput(self) == true
     }
 
-    // Direct input uses unscaled, top-left window coordinates even when
-    // the corresponding position on the virtual desktop is occluded.
+    // Events start in the fitted local view. Validate controls in the remote
+    // window's own coordinate space, not the synthetic desktop or title bar.
+    private func targetPoint(_ point: NSPoint) -> NSPoint? {
+        guard let target = MirrorInput.contentPoint(point, in: bounds, size: box.size),
+              !Self.controls.contains(target) else { return nil }
+        return target
+    }
+
     func permits(_ action: MirrorInput) -> Bool {
         guard directInput, !popupBlocked else { return false }
         switch action {
         case .key, .text: return clicked
-        case .scroll: return false
-        case let .hover(x, y):
-            return remoteContent(NSPoint(x:x, y:y))
-        case let .click(x, y, _, _, _):
+        case .scroll where !nativeInput: return false
+        case let .hover(x, y), let .scroll(x, y, _, _), let .click(x, y, _, _, _):
             let p = NSPoint(x: x, y: y)
-            return bounds.contains(p) && !Self.controls.contains(p)
+            return CGRect(origin: .zero, size: box.size).contains(p) && !Self.controls.contains(p)
         }
     }
 
@@ -273,6 +280,7 @@ import rootshellVNC
         endHover()
         owner?.cancelInput(self)
         click = nil
+        scrolling = false
         clicked = false
         composer?.discard()
     }
@@ -289,7 +297,7 @@ import rootshellVNC
 
     private func waitForInput() {
         let message: String
-        if !enabled || desired != nil || offset != nil || box.size != bounds.size {
+        if !enabled || desired != nil || offset != nil || (!nativeInput && box.size != bounds.size) {
             message = "正在更新窗口，请稍后重试。"
         } else if !NSApp.isActive || window?.isKeyWindow != true || window?.firstResponder !== self {
             message = "请先点选此窗口。"
@@ -329,7 +337,7 @@ import rootshellVNC
         let covered = overLabel(p)
         composer?.discard()
         if covered { warning.removeFromSuperview(); return }
-        guard bounds.contains(p), !Self.controls.contains(p) else { return }
+        guard targetPoint(p) != nil else { return }
         guard !event.modifierFlags.contains(.control) else {
             showInputHint("如需使用右键菜单，请切换到内嵌桌面。")
             return
@@ -344,13 +352,14 @@ import rootshellVNC
         click = nil
         guard event.window === window, event.buttonNumber == 0 else { return }
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(p), hypot(p.x - pending.point.x, p.y - pending.point.y) <= 3 else {
-            showInputHint("如需拖动网页内容，请切换到内嵌桌面。")
+        guard bounds.contains(p), hypot(p.x - pending.point.x, p.y - pending.point.y) <= 3,
+              let target = targetPoint(pending.point) else {
+            showInputHint("如需拖动内容，请切换到内嵌桌面。")
             return
         }
         clicked = pending.mods & 8 == 0
         anchor = NSPoint(x: pending.point.x, y: pending.point.y + 16)
-        owner?.enqueue(.click(x: Int(pending.point.x), y: Int(pending.point.y), button: 0,
+        owner?.enqueue(.click(x: Int(target.x), y: Int(target.y), button: 0,
                               count: pending.count, mods: pending.mods), for: self)
     }
     // Sample only a narrow strip of the already decoded tab bar, on mouse-down.
@@ -404,7 +413,7 @@ import rootshellVNC
     }
     override func resetCursorRects() {
         super.resetCursorRects()
-        guard !viewOnly else { return }
+        guard !viewOnly, !nativeInput else { return }
         for x in [CGFloat(0), bounds.width - 6] {
             addCursorRect(NSRect(x: x, y: 0, width: 6, height: bounds.height), cursor: .resizeLeftRight)
         }
@@ -413,7 +422,7 @@ import rootshellVNC
         }
     }
     func zoomLocal() {
-        guard !viewOnly, let w = window, let screen = w.screen else { return }
+        guard !viewOnly, !nativeInput, let w = window, let screen = w.screen else { return }
         if let back = zoomBack {
             zoomBack = nil
             w.setFrame(back, display: true)
@@ -440,6 +449,7 @@ import rootshellVNC
         guard let w = window else { return }
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(self)
+        if nativeInput { beginClick(e); return }
         let p = convert(e.locationInWindow, from: nil)
         localAction = region(p)
         if e.modifierFlags.contains(.option) && p.y < 40 { localAction = 16 }
@@ -488,7 +498,7 @@ import rootshellVNC
     override func mouseDragged(with e: NSEvent) {
         if directInput && click != nil {
             click = nil
-            showInputHint("如需拖动网页内容，请切换到内嵌桌面。")
+            showInputHint("如需拖动内容，请切换到内嵌桌面。")
             return
         }
         if forwarding {
@@ -516,7 +526,7 @@ import rootshellVNC
         guard !viewOnly else { return }
         endHover()
         click = nil
-        if Self.controls.contains(convert(e.locationInWindow, from: nil)) {
+        if !nativeInput && Self.controls.contains(convert(e.locationInWindow, from: nil)) {
             controlMenu().popUp(positioning: nil, at: NSPoint(x: 10, y: 34), in: self)
             return
         }
@@ -537,7 +547,7 @@ import rootshellVNC
     }
 
     private func remoteContent(_ p: NSPoint) -> Bool {
-        bounds.insetBy(dx: 6, dy: 6).contains(p) && !Self.controls.contains(p) && !overLabel(p)
+        bounds.insetBy(dx: 6, dy: 6).contains(p) && targetPoint(p) != nil && !overLabel(p)
     }
 
     private var pointerIsHere: Bool {
@@ -547,7 +557,7 @@ import rootshellVNC
 
     var canHover: Bool {
         directInput && enabled && ready && NSApp.isActive && !popupBlocked &&
-            desired == nil && offset == nil && bounds.size == box.size &&
+            desired == nil && offset == nil && (nativeInput || bounds.size == box.size) &&
             localAction == 0 && click == nil && hoverPoint != nil && pointerIsHere
     }
 
@@ -579,8 +589,9 @@ import rootshellVNC
     }
 
     private func lookupCursor(_ point: NSPoint, retry: Bool) {
+        guard let target = targetPoint(point) else { return }
         let generation = hoverGeneration
-        owner?.hover(x: Int(point.x), y: Int(point.y), for: self) { [weak self] shape in
+        owner?.hover(x: Int(target.x), y: Int(target.y), for: self) { [weak self] shape in
             guard let self, self.hoverGeneration == generation, self.hoverPoint == point, self.canHover,
                   let w = self.window else { return }
             let current = self.convert(w.mouseLocationOutsideOfEventStream, from: nil)
@@ -642,6 +653,28 @@ import rootshellVNC
         lookupCursor(p, retry: true)
     }
     override func scrollWheel(with e: NSEvent) {
+        if nativeInput {
+            click = nil
+            guard e.window === window, canSend, !popupBlocked else { scrolling = false; return }
+            // Discard momentum after a focus change or cancelled gesture.
+            if e.phase.contains(.began) { scrolling = true }
+            if e.phase.contains(.cancelled) || e.momentumPhase.contains(.ended) {
+                scrolling = false
+                return
+            }
+            guard e.momentumPhase.isEmpty || scrolling else { return }
+            let local = convert(e.locationInWindow, from: nil)
+            guard !overLabel(local), let point = targetPoint(local) else { scrolling = false; return }
+            func points(_ value: CGFloat) -> Int {
+                guard value.isFinite, value != 0 else { return 0 }
+                let delta = e.hasPreciseScrollingDeltas ? value : value * 16
+                return Int(max(-2048, min(2048, delta.rounded(.awayFromZero))))
+            }
+            let dx = points(e.scrollingDeltaX), dy = points(e.scrollingDeltaY)
+            guard dx != 0 || dy != 0 else { return }
+            owner?.enqueue(.scroll(x:Int(point.x), y:Int(point.y), dx:dx, dy:dy), for:self)
+            return
+        }
         if directInput {
             click = nil
             if e.scrollingDeltaX != 0 || e.scrollingDeltaY != 0 {

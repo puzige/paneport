@@ -296,6 +296,7 @@ struct NSScreen {
         try controlRecovery()
         try mixedSelection()
         try viewOnlySelection()
+        try nativeInputs()
         try directInputs()
         var retries = 0
         session.onAuthenticationFailure = { retries += 1 }
@@ -506,6 +507,135 @@ struct NSScreen {
         precondition(ch.op == "poll")
         session.disconnect()
         print("Read-only selection, identity, focus, local fit, close and capability revalidation passed")
+    }
+
+    static func nativeInputs() throws {
+        let session = Session()
+        let target = Endpoint(host:"fixture.invalid", user:"tester", peerID:"paired")
+        let item = #"{"id":"w8-32","title":"Editor","width":1800,"height":1100,"pid":8,"number":32,"bundleID":"com.apple.TextEdit","instance":"run-a"}"#
+        let viewer = #"{"id":"w9-33","title":"Viewer","width":840,"height":520,"pid":9,"number":33,"bundleID":"com.apple.Preview","instance":"run-b","viewOnly":true}"#
+        let chrome = #"{"id":"1","title":"Tab","width":840,"height":520}"#
+        let list = #"{"directInput":true,"nativeInput":true,"items":["# + [item, viewer, chrome].joined(separator:",") + "]}"
+        let editorState = #"{"id":"w8-32","pid":8,"number":32,"bundleID":"com.apple.TextEdit","instance":"run-a","nativeInput":true,"box":{"x":-2200,"y":37,"width":1800,"height":1100},"focus":false,"clear":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}"#
+        let viewerState = #"{"id":"w9-33","pid":9,"number":33,"bundleID":"com.apple.Preview","instance":"run-b","viewOnly":true,"box":{"x":0,"y":0,"width":840,"height":520},"focus":false,"clear":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}"#
+        let poll = #"{"states":["# + editorState + "," + viewerState + "]}"
+        let selected = #"{"nativeInput":true,"# + poll.dropFirst()
+        let state = try JSONDecoder().decode(RemoteWindow.self, from: Data(editorState.utf8))
+        let ok = #"{"done":true}"#
+        var notices = [String]()
+        session.onNotice = { notices.append($0) }
+        session.connect(target, password: UUID().uuidString)
+        wait("native login") { VNCSession.current?.connectionState.isConnected == true }
+        VNCSession.current?.deliverFrame()
+        wait("native list") { Chrome.current?.op == "list" }
+        let ch = Chrome.current!
+        try ch.reply(list)
+        session.open(ids:["w8-32", "1"])
+        precondition(!ch.busy && notices.count == 1, "Mixed input routes must not degrade to foreground")
+        session.open(ids:["1", "w9-33"])
+        precondition(!ch.busy && notices.count == 2, "A viewer must not force Chrome to the foreground")
+        func select() {
+            session.open(ids:["w8-32","w9-33"])
+            precondition(ch.op == "select" && ch.request["nativeInput"] as? Bool == true && ch.request["directInput"] == nil)
+        }
+        for invalid in [poll, #"{"directInput":true,"# + selected.dropFirst(),
+                        selected.replacingOccurrences(of:"run-a", with:"replacement"),
+                        selected.replacingOccurrences(of:editorState, with:editorState.replacingOccurrences(of:#""nativeInput":true,"#, with:""))] {
+            select()
+            try ch.reply(invalid)
+            precondition(ch.op == "list" && !session.directInput && !session.nativeInput)
+            try ch.reply(list)
+        }
+        select()
+        try ch.reply(selected)
+        let window = NSApp.keyWindow!, board = window.contentView as! Board
+        precondition(session.nativeInput && session.directInput && session.allowsInput(board))
+        precondition(window.frame.size == CGSize(width:1426, height:900) && board.box == state.box.rect)
+        let bounds = CGRect(x:0,y:0,width:1426,height:872)
+        precondition(MirrorInput.contentPoint(CGPoint(x:713,y:436), in:bounds, size:board.box.size) == CGPoint(x:900,y:550))
+        precondition(MirrorInput.contentPoint(CGPoint(x:1426,y:0), in:bounds, size:board.box.size) == nil)
+        for action in [MirrorInput.scroll(x:1800,y:1,dx:0,dy:1), .scroll(x:5,y:5,dx:0,dy:0),
+                       .scroll(x:0,y:1,dx:-2049,dy:3)] {
+            precondition(action.command(id:board.remoteID, number:board.number, box:board.box, nativeInput:true) == nil)
+        }
+        window.frame.size.width = 2300
+        session.windowDidMove(Notification(name:NSWindow.didMoveNotification, object:window))
+        session.windowDidResize(Notification(name:NSWindow.didResizeNotification, object:window))
+        session.requestFocus(board)
+        precondition(board.desired == nil && board.offset == nil)
+        wait("native poll without layout commands") { ch.busy }
+        precondition(ch.op == "poll")
+        let click = MirrorInput.click(x:900,y:550,button:0,count:1,mods:0)
+        let selectAll = MirrorInput.key(code:0,mods:8)
+        let text = MirrorInput.text("中文")
+        session.enqueue(click, for:board)
+        for _ in 0..<100 { session.enqueue(.scroll(x:900,y:610,dx:0,dy:-2), for:board) }
+        session.enqueue(selectAll, for:board)
+        session.enqueue(text, for:board)
+        try ch.reply(poll)
+        func verify(_ expected: MirrorInput) throws {
+            wait("native input") { ch.busy }
+            if ch.op == "poll" { try ch.reply(poll); wait("native queued input") { ch.busy } }
+            precondition(ch.op == "input")
+            let request = try HostInputRequest(ch.request, for:state)
+            precondition(request.action == expected && request.id == board.remoteID)
+        }
+        for expected in [click, .scroll(x:900,y:610,dx:0,dy:-200), selectAll, text] {
+            try verify(expected)
+            try ch.reply(ok)
+        }
+        session.enqueue(click, for:board)
+        try verify(click)
+        session.enqueue(text, for:board)
+        session.reveal(id:"w9-33")
+        let reader = NSApp.keyWindow!.contentView as! Board
+        precondition(reader.viewOnly && !session.allowsInput(reader))
+        session.enqueue(click, for:reader)
+        try ch.reply(ok)
+        wait("read-only cancels native queue") { ch.busy }
+        precondition(ch.op == "poll" && !reader.failures.isEmpty)
+        try ch.reply(poll)
+        session.reveal(id:"w8-32")
+        wait("revalidate mode") { ch.busy }
+        precondition(ch.op == "poll")
+        try ch.reply(poll.replacingOccurrences(of:#""nativeInput":true,"#, with:""))
+        precondition(ch.op == "list" && !session.directInput && !session.nativeInput)
+        try ch.reply(list)
+        session.open(ids:["w9-33"])
+        precondition(ch.op == "select" && ch.request["nativeInput"] == nil && ch.request["directInput"] == nil)
+        try ch.reply(#"{"states":["# + viewerState + "]}")
+        precondition(!session.nativeInput && !session.directInput)
+        session.refresh()
+
+        // Same process, title, size and position. Only the window IDs differ.
+        func sibling(_ json: String) -> String {
+            json.replacingOccurrences(of:"w8-32", with:"w8-34")
+                .replacingOccurrences(of:#""number":32"#, with:#""number":34"#)
+        }
+        let stacked = poll.replacingOccurrences(of:viewerState, with:sibling(editorState))
+        try ch.reply(list.replacingOccurrences(of:viewer, with:sibling(item)))
+        session.open(ids:["w8-32","w8-34"])
+        precondition(ch.request["nativeInput"] as? Bool == true)
+        try ch.reply(#"{"nativeInput":true,"# + stacked.dropFirst())
+        let behind = NSApp.keyWindow!.contentView as! Board
+        wait("overlap poll") { ch.busy }
+        precondition(ch.op == "poll")
+        session.enqueue(click, for:behind)
+        session.enqueue(text, for:behind)
+        session.reveal(id:"w8-34")
+        let siblingBoard = NSApp.keyWindow!.contentView as! Board
+        session.enqueue(click, for:siblingBoard)
+        session.enqueue(selectAll, for:siblingBoard)
+        try ch.reply(stacked)
+        precondition(ch.op == "input" && ch.request["id"] as? String == "w8-34" &&
+                     ch.request["kind"] as? String == "click" && ch.request["number"] as? UInt32 == 34)
+        try ch.reply(#"{"error":"focus"}"#)
+        wait("rejected click cancels shortcut") { ch.busy }
+        precondition(ch.op == "poll" && siblingBoard.failures.count == 1)
+        try ch.reply(stacked)
+        precondition(!ch.busy)
+        session.disconnect()
+        print("Native background negotiation, local geometry, scroll coalescing, shortcuts, text, read-only and revocation passed")
     }
 
     static func directInputs() throws {

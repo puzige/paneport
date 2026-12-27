@@ -1,8 +1,9 @@
 import Foundation
 
 extension HostScope {
-    func command(_ line: String, enabled: Bool = false) throws -> Command {
-        guard case let .controller(command) = try request(Data(line.utf8), directInputEnabled: enabled) else {
+    func command(_ line: String, enabled: Bool = false, native: Bool = false) throws -> Command {
+        guard case let .controller(command) = try request(Data(line.utf8), directInputEnabled: enabled,
+                                                          nativeInputEnabled: native) else {
             preconditionFailure("Expected a controller command")
         }
         return command
@@ -70,7 +71,7 @@ extension HostTests {
         ]
         for (line, action) in valid {
             guard case let .input(event, window) = read(line) else { preconditionFailure("Input rejected") }
-            precondition(event.action == action && window.pid == 17 && window.number == 101)
+            precondition(event.action == action && window.pid == 17 && window.number == 101 && event.deadline == nil)
         }
         for (before, after) in [
             (#""id":"1""#, #""id":"2""#), (#""id":"1""#, #""id":1"#),
@@ -140,9 +141,15 @@ extension HostTests {
         try await send(list, to:a)
         let selected = try await send(select, to:a)
         precondition(selected.directInput == true && selected.hover == true && selected.states?.first?.active == false)
+        // Toggling native control must not invalidate an independent Chrome pipe.
+        server.nativeInputWillChange()
+        UserDefaults.standard.register(defaults:["nativeInputEnabled":true])
+        try await send(#"{"op":"poll"}"#, to:a)
         sinks[0].hoverCursor = "hand"
         let accepted = try await send(click, to:a)
         precondition(accepted.done == true && accepted.error == nil && accepted.cursor == nil && sinks[0].sends == 1)
+        server.nativeInputWillChange()
+        UserDefaults.standard.register(defaults:["nativeInputEnabled":false])
         let afterClick = sinks[0].resets
         for cursor in ["arrow", "hand", "text", "crosshair", "other", nil] {
             sinks[0].hoverCursor = cursor
@@ -211,5 +218,193 @@ extension HostTests {
         let eof = try await next(replacement)
         precondition(eof.isEmpty && sinks[2].resets > before)
         print("Direct input validation, negotiation, per-peer isolation and revocation passed")
+    }
+}
+
+// Both native windows have the same owner. A read-only sibling must not
+// inherit control even when the peer has correctly selected both windows.
+private final class BackgroundController: WindowController {
+    static let catalog = #"""
+    {"items":[
+      {"id":"w81-301","bundleID":"com.apple.TextEdit","title":"","width":800,"height":600,"pid":81,"number":301,"instance":"A"},
+      {"id":"w81-302","bundleID":"com.apple.TextEdit","title":"","width":800,"height":600,"pid":81,"number":302,"instance":"A","viewOnly":true},
+      {"id":"1","title":"","width":800,"height":600,"pid":17,"number":101}
+    ],"directInput":true,"nativeInput":true,"hover":true}
+    """#
+    static let controlled = #"""
+    {"id":"w81-301","bundleID":"com.apple.TextEdit","instance":"A","nativeInput":true,
+     "box":{"x":-800,"y":20,"width":800,"height":600},"number":301,"pid":81,
+     "clear":false,"focus":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}
+    """#
+    static let readOnly = #"""
+    {"id":"w81-302","bundleID":"com.apple.TextEdit","instance":"A","viewOnly":true,
+     "box":{"x":0,"y":0,"width":800,"height":600},"number":302,"pid":81,
+     "clear":false,"focus":false,"active":false,"keyboard":false,"popups":[],"blocked":[]}
+    """#
+    static let both = #"{"op":"select","ids":["w81-301","w81-302"],"width":900,"height":600,"nativeInput":true}"#
+    static let scroll = #"{"op":"input","id":"w81-301","number":301,"box":{"x":-800,"y":20,"width":800,"height":600},"kind":"scroll","x":15,"y":18,"dx":0,"dy":20}"#
+    static let viewScroll = scroll.replacingOccurrences(of:"301",with:"302")
+        .replacingOccurrences(of:"-800",with:"0").replacingOccurrences(of:#""y":20"#,with:#""y":0"#)
+
+    func release() {}
+    func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
+        let data: String
+        if command.op == "list" {
+            data = Self.catalog
+        } else {
+            precondition(!command.directInput && command.nativeInput)
+            let states = command.ids.map { $0 == "w81-301" ? Self.controlled : Self.readOnly }
+            data = #"{"states":[\#(states.joined(separator:","))],"directInput":true,"nativeInput":true,"hover":true}"#
+        }
+        return Data(data.replacingOccurrences(of:"\n",with:"").utf8)
+    }
+}
+
+@MainActor private final class BackgroundSink: HostInputSink {
+    var sends = 0
+    func reset() {}
+    func send(_ request: HostInputRequest, to state: RemoteWindow) -> String? {
+        precondition(request.action == .scroll(x:15, y:18, dx:0, dy:20))
+        precondition(state.nativeInput == true && state.id == "w81-301" && state.instance == "A")
+        sends += 1
+        return nil
+    }
+}
+
+extension HostTests {
+    static func nativeInputScope() throws {
+        typealias C = BackgroundController
+        let catalog = try JSONDecoder().decode(ChromeReply.self, from: Data(C.catalog.utf8))
+        func reply(_ controlled: String) throws -> ChromeReply {
+            let data = Data(#"{"states":[\#(controlled),\#(C.readOnly)]}"#.utf8)
+            return try JSONDecoder().decode(ChromeReply.self, from:data)
+        }
+        var scope = HostScope()
+        func read(_ command: String, enabled: Bool = true, now: Double = 20.1) -> HostScope.Request? {
+            try? scope.request(Data(command.utf8), directInputEnabled:true, nativeInputEnabled:enabled, now:now)
+        }
+        let legacy = C.both.replacingOccurrences(of:#","nativeInput":true"#,with:"")
+        try scope.receive(scope.command(list,enabled:true),reply:catalog)
+        precondition(read(C.both) == nil && read(legacy) == nil && read(legacy,enabled:false) != nil)
+        let foreground = try scope.command(legacy)
+        let desktopState = C.controlled.replacingOccurrences(of:"-800",with:"0")
+            .replacingOccurrences(of:#""nativeInput":true"#,with:#""nativeInput":false"#)
+        var oldSession = scope
+        let unsolicited = try reply(C.controlled)
+        precondition((try? oldSession.receive(foreground,reply:unsolicited)) == nil)
+        try oldSession.receive(foreground,reply:reply(desktopState))
+        let focus = Data(#"{"op":"focus","id":"w81-301"}"#.utf8)
+        precondition((try? oldSession.request(focus,nativeInputEnabled:true)) == nil)
+        let offered = try scope.command(list,enabled:true,native:true)
+        try scope.receive(offered,reply:catalog)
+        precondition(read(legacy) == nil && read(legacy,enabled:false) == nil && read(C.both,enabled:false) == nil)
+        let view = C.both.replacingOccurrences(of:#""w81-301","#,with:"")
+        precondition(read(view) == nil && read(view.replacingOccurrences(of:#","nativeInput":true"#,with:"")) != nil)
+        for bad in ["false","1","null",#""true""#,#"true,"directInput":true"#] {
+            precondition(read(C.both.replacingOccurrences(of:"true",with:bad)) == nil)
+        }
+        for bad in [legacy,C.both] {
+            precondition(read(bad.replacingOccurrences(of:"w81-302",with:"1")) == nil)
+            precondition(read(bad.replacingOccurrences(of:"w81-301",with:"1")) == nil)
+        }
+        precondition(read(C.both.replacingOccurrences(of:"nativeInput",with:"directInput")) == nil)
+        precondition(read(select) != nil) // Pure Chrome still negotiates its own capability.
+        let chosen = try scope.command(C.both,native:true)
+        precondition(chosen.nativeInput && !chosen.directInput)
+        let downgraded = try reply(desktopState)
+        var copy = scope
+        precondition((try? copy.receive(chosen,reply:downgraded)) == nil)
+        for (before,after) in [
+            (#""nativeInput":true"#,#""nativeInput":false"#),
+            (#""instance":"A""#,#""instance":"B""#),
+            (#""active":false"#,#""active":true"#),
+            (#""focus":false"#,#""focus":true"#),
+            (#""keyboard":false"#,#""keyboard":true"#),
+            (#""popups":[]"#,#""popups":[{"number":311,"layer":101,"box":{"x":40,"y":50,"width":100,"height":40}}]"#)
+        ] {
+            var copy = scope
+            let forged = try reply(C.controlled.replacingOccurrences(of:before,with:after))
+            precondition((try? copy.receive(chosen,reply:forged)) == nil)
+            precondition(!copy.permits(HostWindow(number:301,pid:81),video:true) && copy.popups.isEmpty)
+        }
+        try scope.receive(chosen,reply:reply(C.controlled),now:20)
+        precondition(scope.nativeInput && !scope.directInput && scope.popups.isEmpty)
+        precondition(read(C.scroll) != nil && read(C.viewScroll) == nil && read(C.scroll,enabled:false) == nil)
+        for (fields, expected) in [
+            (#""kind":"click","x":10,"y":20,"count":1,"button":0,"mods":0"#,
+             HostInputRequest.Action.click(x:10,y:20,button:0,count:1,mods:0)),
+            (#""kind":"text","text":"中文""#, .text("中文")),
+            (#""kind":"key","code":0,"mods":8"#, .key(code:0,mods:8))
+        ] {
+            let payload = C.scroll.replacingOccurrences(of:#""kind":"scroll","x":15,"y":18,"dx":0,"dy":20"#, with:fields)
+            guard case let .input(event, state) = read(payload) else { preconditionFailure("Rejected native action") }
+            precondition(event.action == expected && state.nativeInput == true && event.deadline == 20.6)
+        }
+        precondition(read(C.scroll,now:20.6) == nil && read(C.scroll.replacingOccurrences(of:"-800",with:"0")) == nil)
+        for op in [#"{"op":"focus","id":"w81-301"}"#,#"{"op":"size","id":"w81-301","width":800,"height":500}"#,
+                   #"{"op":"pan","id":"w81-301","x":0}"#] { precondition(read(op) == nil) }
+        let poll = try scope.command(#"{"op":"poll"}"#,native:true)
+        precondition(poll.nativeInput)
+        try scope.receive(poll,reply:reply(C.controlled),now:21)
+        guard case let .input(refreshed, _) = read(C.scroll,now:21.1) else { preconditionFailure() }
+        precondition(refreshed.deadline == 21.6)
+        scope.disconnected()
+        precondition(!scope.nativeInput && read(C.scroll,now:21.1) == nil)
+    }
+
+    @MainActor static func nativeInputService() async throws {
+        typealias C = BackgroundController
+        var sinks = [BackgroundSink]()
+        let server = HostService(makeController:{ C() },makeInput:{
+            let sink = BackgroundSink()
+            sinks.append(sink)
+            return sink
+        })
+        func enable(_ value: Bool) {
+            UserDefaults.standard.register(defaults:["nativeInputEnabled":value,"directInputEnabled":false])
+        }
+        enable(false)
+        defer { server.stop(); enable(false) }
+        let a = try server.open(peer:"A",kind:"control",number:0,pid:0)
+        let disabled = try await send(list,to:a)
+        precondition(disabled.nativeInput == nil && disabled.directInput == nil && disabled.hover == nil)
+        enable(true)
+        let offered = try await send(list,to:a)
+        precondition(offered.nativeInput == true && offered.directInput == nil && offered.hover == nil)
+        let selected = try await send(C.both,to:a)
+        precondition(selected.nativeInput == true && selected.directInput == nil)
+        let b = try server.open(peer:"B",kind:"control",number:0,pid:0)
+        let other = try await send(C.scroll,to:b)
+        precondition(other.error == "unavailable" && sinks[1].sends == 0)
+        let poll = try await send(#"{"op":"poll"}"#,to:a)
+        precondition(poll.nativeInput == nil && poll.directInput == nil && poll.hover == nil)
+        server.revokeInput() // Disabling Chrome does not revoke the native selection.
+        let accepted = try await send(C.scroll,to:a)
+        precondition(accepted.done == true && sinks[0].sends == 1)
+        let denied = try await send(C.viewScroll,to:a)
+        precondition(denied.error == "stale" && sinks[0].sends == 1)
+        enable(false)
+        let disabledInput = try await send(C.scroll,to:a)
+        precondition(disabledInput.error == "unavailable")
+        enable(true)
+        try await send(#"{"op":"poll"}"#,to:a)
+        let revoked = try await send(C.scroll,to:a)
+        precondition(revoked.error == "unavailable" && sinks[0].sends == 1)
+        try await send(list,to:a)
+        try await send(C.both,to:a)
+        let restored = try await send(C.scroll,to:a)
+        precondition(restored.done == true && sinks[0].sends == 2)
+        try await send(list,to:b)
+        try await send(C.both,to:b)
+        try await send(#"{"op":"drop","id":"w81-301"}"#,to:a)
+        let stale = try await send(C.scroll,to:a)
+        precondition(stale.error == "stale" && sinks[0].sends == 2)
+        server.nativeInputWillChange()
+        enable(false)
+        let end = try await next(b)
+        precondition(end.isEmpty)
+        let retained = try await send(#"{"op":"poll"}"#,to:a)
+        precondition(retained.states?.first?.viewOnly == true)
+        print("Native background negotiation, isolated grants, expiry, opt-out, drop and revocation passed")
     }
 }

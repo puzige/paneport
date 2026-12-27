@@ -20,6 +20,7 @@ struct DevicesView: View {
     @ObservedObject private var center = DeviceCenter.shared
     @PaneportViewState private var page: DevicePage = .mine
     @AppStorage("directInputEnabled") private var directInputEnabled = false
+    @AppStorage("nativeInputEnabled") private var nativeInputEnabled = false
     @PaneportViewState private var inputAllowed = false
     @PaneportViewState private var adding = false
     @PaneportViewState private var removing: KnownMac?
@@ -67,10 +68,10 @@ struct DevicesView: View {
             }) { page = .mine }
         }
         .onChange(of: page) { _, value in
-            if value == .sharing { center.refreshPermissions(); inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted() }
+            if value == .sharing { center.refreshPermissions(); inputAllowed = (nativeInputEnabled || directInputEnabled) ? DirectInput.authorized : AXIsProcessTrusted() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if page == .sharing { center.refreshPermissions(); inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted() }
+            if page == .sharing { center.refreshPermissions(); inputAllowed = (nativeInputEnabled || directInputEnabled) ? DirectInput.authorized : AXIsProcessTrusted() }
         }
         .alert(removalTitle, isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                presenting: removing) { mac in
@@ -372,7 +373,7 @@ struct DevicesView: View {
                 }
                 if !inputAllowed {
                     HStack {
-                        permission("辅助功能", detail: "未授权时，普通应用窗口只能查看。调整窗口和后台操作 Chrome 需要此权限。")
+                        permission("辅助功能", detail: "未授权时，普通应用窗口只能查看。调整窗口和后台操作需要此权限。")
                         settingsButton("com.apple.preference.security?Privacy_Accessibility", label: "打开辅助功能设置")
                     }
                 }
@@ -382,7 +383,16 @@ struct DevicesView: View {
                     Toggle("后台操作 Chrome", isOn: Binding(get: { directInputEnabled }, set: { enabled in
                         directInputEnabled = enabled
                         if !enabled { center.revokeBackgroundInput() }
-                        inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted()
+                        inputAllowed = (nativeInputEnabled || directInputEnabled) ? DirectInput.authorized : AXIsProcessTrusted()
+                    })).toggleStyle(.switch).labelsHidden()
+                }
+                HStack {
+                    permission("后台操作普通应用", detail: "允许已授权设备直接操作所选窗口，无需再验证屏幕共享密码。Chrome 单独设置。更改后请重新选窗。")
+                    Toggle("后台操作普通应用", isOn: Binding(get: { nativeInputEnabled }, set: { enabled in
+                        guard nativeInputEnabled != enabled else { return }
+                        center.nativeInputWillChange()
+                        nativeInputEnabled = enabled
+                        inputAllowed = (nativeInputEnabled || directInputEnabled) ? DirectInput.authorized : AXIsProcessTrusted()
                     })).toggleStyle(.switch).labelsHidden()
                 }
                 let clients = center.devices.filter { $0.canConnectHere }

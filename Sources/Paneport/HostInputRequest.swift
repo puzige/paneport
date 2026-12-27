@@ -22,13 +22,25 @@ struct HostInputRequest {
     let number: UInt32
     let box: RemoteBox
     let action: Action
+    let deadline: TimeInterval?
+
+#if HYBRID_TRIAL
+    init(id: String, number: UInt32, box: RemoteBox, action: Action) {
+        self.id = id
+        self.number = number
+        self.box = box
+        self.action = action
+        self.deadline = nil
+    }
+#endif
 }
 
 extension HostInputRequest {
-    init(_ fields: [String: Any], for state: RemoteWindow) throws {
+    init(_ fields: [String: Any], for state: RemoteWindow, deadline: TimeInterval? = nil) throws {
+        self.deadline = deadline
         let denied = CocoaError(.fileReadNoPermission)
         guard fields["op"] as? String == "input", let kind = fields["kind"] as? String else { throw denied }
-        guard state.box.valid, fields["id"] as? String == state.id,
+        guard state.viewOnly != true, state.validForDisplay, fields["id"] as? String == state.id,
               hostInteger(fields["number"]) == Int(state.number),
               let bounds = fields["box"] as? [String: Any], bounds.count == 4,
               hostInteger(bounds["x"]) == state.box.x, hostInteger(bounds["y"]) == state.box.y,

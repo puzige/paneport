@@ -19,6 +19,7 @@ import Network
     }
 
     func revokeInput() {}
+    func nativeInputWillChange() {}
 
     func revoke(peer: String) {
         if peers.remove(peer) != nil { Self.opened.removeValue(forKey: peer)?.close() }

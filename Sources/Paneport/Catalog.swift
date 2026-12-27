@@ -118,8 +118,19 @@ struct RemoteWindow: Decodable {
     var viewOnly: Bool? = nil
     var bundleID: String? = nil
     var instance: String? = nil
+    var nativeInput: Bool? = nil
 
     var validForDisplay: Bool {
+        if nativeInput == true {
+            // Coordinates belong to the host's actual display arrangement. They
+            // must never become high-performance desktop input coordinates.
+            return viewOnly != true && pid > 1 && number > 0 && id == "w\(pid)-\(number)" &&
+                bundleID?.isEmpty == false && bundleID != "com.google.Chrome" && instance?.isEmpty == false &&
+                (-65536...65536).contains(box.x) && (-65536...65536).contains(box.y) &&
+                (80...4096).contains(box.width) && (80...4096).contains(box.height) &&
+                box.width * box.height <= 5_000_000 && !clear && !focus &&
+                active == false && keyboard == false && popups?.isEmpty == true && blocked?.isEmpty == true
+        }
         guard viewOnly == true else { return box.valid }
         // At 2×, the capture and decoder allow at most 20 million pixels.
         return pid > 0 && number > 0 && id == "w\(pid)-\(number)" &&
@@ -137,7 +148,7 @@ struct RemoteWindow: Decodable {
               item.pid == nil || item.pid == pid,
               (item.viewOnly == true) == (viewOnly == true), instance == item.instance,
               bundleID == item.applicationID || (bundleID == nil && instance == nil) else { return false }
-        guard viewOnly == true else { return true }
+        guard viewOnly == true || nativeInput == true else { return true }
         return !item.isChrome && instance?.isEmpty == false && item.number == number && item.pid == pid &&
             item.width == box.width && item.height == box.height
     }
@@ -146,6 +157,7 @@ struct RemoteWindow: Decodable {
 struct ChromeReply: Decodable {
     var done: Bool? = nil
     var directInput: Bool? = nil
+    var nativeInput: Bool? = nil
     var hover: Bool? = nil
     var cursor: String? = nil
     let states: [RemoteWindow]?

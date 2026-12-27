@@ -33,6 +33,10 @@ struct HostScope {
     private var selected = [String: RemoteWindow]()
     private var inputExpiry: TimeInterval = 0
     private(set) var directInput = false
+    private(set) var nativeInput = false
+    var controlsNative: Bool {
+        selected.contains { catalog[$0.key]?.isChrome == false && $0.value.viewOnly != true }
+    }
     private(set) var popups = [HostWindow: PopupGrant]()
     private(set) var popupExpiry: TimeInterval = 0
 
@@ -49,6 +53,8 @@ struct HostScope {
         let op: String
         let ids: [String]
         let directInput: Bool
+        let nativeInput: Bool
+        let foreground: NativeWindows.ForegroundGrant?
         // Peer.route clears the outgoing scope before the select reply.
         let catalog: [String: Item]
     }
@@ -67,7 +73,7 @@ struct HostScope {
 
     // Re-encode after validation. Never pass peer bytes to osascript as code
     // or copy a second JSON value into the controller's input stream.
-    func request(_ line: Data, directInputEnabled: Bool = false,
+    func request(_ line: Data, directInputEnabled: Bool = false, nativeInputEnabled: Bool = false,
                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> Request {
         let denied = CocoaError(.fileReadNoPermission)
         guard line.count <= Self.lineLimit,
@@ -75,11 +81,13 @@ struct HostScope {
               let op = fields["op"] as? String else { throw denied }
         if op == "input" {
             do {
-                guard directInputEnabled, directInput, !selected.isEmpty else { throw HostInputRequest.Rejection.unavailable }
+                guard !selected.isEmpty, (directInput && directInputEnabled) || (nativeInput && nativeInputEnabled)
+                else { throw HostInputRequest.Rejection.unavailable }
                 guard now < inputExpiry, let id = fields["id"] as? String, let state = selected[id],
-                      catalog[id]?.isChrome == true, state.viewOnly != true
+                      catalog[id]?.isChrome == directInput, state.viewOnly != true,
+                      (state.nativeInput == true) == nativeInput
                 else { throw HostInputRequest.Rejection.stale }
-                return .input(try HostInputRequest(fields, for: state), state)
+                return .input(try HostInputRequest(fields, for: state, deadline: nativeInput ? inputExpiry : nil), state)
             } catch where fields["kind"] as? String == "hover" {
                 // A late or invalid pointer sample cannot invalidate a verified click.
                 throw RejectedHover(reason: (error as? HostInputRequest.Rejection)?.rawValue ?? "unsupported")
@@ -93,25 +101,54 @@ struct HostScope {
         var keys: Set<String> = ["op"]
         var ids = Array(selected.keys)
         var direct = directInput
+        var native = nativeInput
+        var foreground: NativeWindows.ForegroundGrant?
+        // An existing foreground selection must be renegotiated when the host
+        // switches to background operation. Never continue with desktop focus.
+        if nativeInputEnabled && !nativeInput && op != "list" && op != "release" && controlsNative {
+            throw denied
+        }
         switch op {
         case "list", "release":
             ids.removeAll()
             direct = op == "list" && directInputEnabled
+            native = op == "list" && nativeInputEnabled
         case "select":
             keys.formUnion(["ids", "width", "height"])
-            direct = fields["directInput"] != nil
-            if direct {
-                keys.insert("directInput")
-                guard let flag = fields["directInput"] as? NSNumber,
+            func requested(_ key: String) throws -> Bool {
+                guard let value = fields[key] else { return false }
+                keys.insert(key)
+                guard let flag = value as? NSNumber,
                       CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { throw denied }
-                guard directInput, directInputEnabled else { throw HostInputRequest.Rejection.unavailable }
+                return true
             }
+            direct = try requested("directInput")
+            native = try requested("nativeInput")
+            guard !(direct && native) else { throw denied }
             guard selected.isEmpty, let chosen = fields["ids"] as? [String],
                   (1...2).contains(chosen.count), Set(chosen).count == chosen.count,
                   chosen.allSatisfy({ catalog[$0] != nil }),
                   integer("width", in: 320...16384), integer("height", in: 240...16384)
             else { throw denied }
-            if direct && chosen.contains(where: { catalog[$0]?.isChrome != true }) { throw denied }
+            let items = chosen.compactMap { catalog[$0] }
+            // Even a read-only native window would send a mixed selection
+            // through the legacy foreground Chrome controller.
+            if (nativeInput || nativeInputEnabled) && items.contains(where: { $0.isChrome }) &&
+                items.contains(where: { !$0.isChrome }) { throw denied }
+            if direct {
+                guard directInput, directInputEnabled else { throw HostInputRequest.Rejection.unavailable }
+                guard items.allSatisfy(\.isChrome) else { throw denied }
+            }
+            let controllable = items.filter { !$0.isChrome && $0.viewOnly != true }
+            if native {
+                guard nativeInput, nativeInputEnabled else { throw HostInputRequest.Rejection.unavailable }
+                guard !controllable.isEmpty, !items.contains(where: \.isChrome),
+                      controllable.allSatisfy({ $0.instance?.isEmpty == false }) else { throw denied }
+            } else if !controllable.isEmpty {
+                // Old clients must never silently fall back to raising these windows.
+                guard !nativeInput, !nativeInputEnabled else { throw HostInputRequest.Rejection.unavailable }
+                foreground = NativeWindows.ForegroundGrant()
+            }
             ids = chosen
         case "poll":
             guard !selected.isEmpty else { throw denied }
@@ -119,7 +156,7 @@ struct HostScope {
             keys.insert("id")
             guard let id = fields["id"] as? String, let state = selected[id],
                   op == "drop" || state.viewOnly != true else { throw denied }
-            if op == "focus" && directInput { throw denied }
+            if (op == "focus" && directInput) || (op != "drop" && nativeInput) { throw denied }
             if op == "drop" {
                 guard ids.count == 2 else { throw denied }
                 ids.removeAll { $0 == id }
@@ -135,8 +172,8 @@ struct HostScope {
         }
         guard Set(fields.keys) == keys else { throw denied }
         let bytes = try JSONSerialization.data(withJSONObject: fields) + Data([10])
-        return .controller(Command(bytes: bytes, op: op, ids: ids, directInput: direct,
-                                   catalog: op == "select" ? catalog : [:]))
+        return .controller(Command(bytes: bytes, op: op, ids: ids, directInput: direct, nativeInput: native,
+                                   foreground: foreground, catalog: op == "select" ? catalog : [:]))
     }
 
     mutating func receive(_ command: Command, reply: ChromeReply,
@@ -149,6 +186,7 @@ struct HostScope {
         // Publish no partial grants if a later entry fails validation.
         var next = HostScope()
         next.directInput = command.directInput
+        next.nativeInput = command.nativeInput
         if command.op == "list" {
             guard let items = reply.items else { throw invalid }
             var numbers = Set<UInt32>()
@@ -187,8 +225,10 @@ struct HostScope {
                   Set(states.map(\.number)).count == states.count else { throw invalid }
             for state in states {
                 guard let item = bindings[state.id], state.matches(item),
+                      (state.nativeInput == true) == (command.nativeInput && item.viewOnly != true),
                       command.op == "select" || previous[state.id]?.target == state.target else { throw invalid }
                 if item.isChrome {
+                    guard !command.nativeInput else { throw invalid }
                     // An unnumbered legacy item cannot claim a different listed
                     // window, a native application's PID, or a replacement Chrome.
                     if item.number == nil, command.op == "select" {
@@ -211,8 +251,8 @@ struct HostScope {
                 next.grants[state.target] = item.identity
                 next.selected[state.id] = state
             }
-            if next.directInput { next.inputExpiry = now + 0.6 }
-            next.grantPopups(now: now)
+            if next.directInput || next.nativeInput { next.inputExpiry = now + 0.6 }
+            if !next.nativeInput { next.grantPopups(now: now) }
         }
         self = next
     }
@@ -244,6 +284,7 @@ struct HostScope {
         catalog.removeAll()
         selected.removeAll()
         directInput = false
+        nativeInput = false
         inputExpiry = 0
         clearPopups()
     }
@@ -416,6 +457,10 @@ extension NativeWindows: WindowController {}
         UserDefaults.standard.bool(forKey: "directInputEnabled")
     }
 
+    private static var nativeInputEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "nativeInputEnabled")
+    }
+
     private enum Route {
         case controller(HostScope.Command)
         case reply(Data)
@@ -438,7 +483,10 @@ extension NativeWindows: WindowController {}
         var media = [HostPipe]()
         private let log = Logger(subsystem: "io.paneport.app", category: "WindowControl")
         private var lastInputState: String?
-        private var inputRevoked = false
+        private(set) var inputRevoked = false
+        // Keep this true through select, drop and release until the worker has
+        // finished. The scope itself is cleared *before* the select reply.
+        var controlsNative = false
 
         func clear(keepPreviews: Bool = false) {
             inputRevoked = false
@@ -456,9 +504,10 @@ extension NativeWindows: WindowController {}
         // Validate and deliver in one MainActor turn, on the current control pipe.
         func route(_ line: Data) throws -> Route {
             let enabled = HostService.directInputEnabled
-            if scope.directInput && !enabled { revokeInput() }
+            let nativeEnabled = HostService.nativeInputEnabled
+            if scope.directInput && !enabled || scope.nativeInput && !nativeEnabled { revokeInput() }
             do {
-                switch try scope.request(line, directInputEnabled: enabled) {
+                switch try scope.request(line, directInputEnabled: enabled, nativeInputEnabled: nativeEnabled) {
                 case let .input(request, state):
                     guard !inputRevoked else { throw HostInputRequest.Rejection.unavailable }
                     let error = input.send(request, to: state)
@@ -467,8 +516,11 @@ extension NativeWindows: WindowController {}
                     }
                     return try .inputReply(error)
                 case .controller(let command):
-                    if command.op == "select", command.directInput, inputRevoked {
+                    if command.op == "select", command.directInput || command.nativeInput, inputRevoked {
                         throw HostInputRequest.Rejection.unavailable
+                    }
+                    if command.op == "select" {
+                        controlsNative = command.nativeInput || command.foreground != nil
                     }
                     if ["list", "select", "release"].contains(command.op) {
                         clear()
@@ -517,9 +569,19 @@ extension NativeWindows: WindowController {}
         self.makeInput = makeInput
     }
 
+    // The Chrome switch only invalidates its own background input.
     // A quick off/on between two polls must also invalidate an existing click.
     func revokeInput() {
-        for peer in peers.values { peer.revokeInput() }
+        for peer in peers.values where !peer.controlsNative { peer.revokeInput() }
+    }
+
+    // Synchronize with outstanding AX writes before the preference changes.
+    // Pure Chrome and read-only selections do not use native control.
+    func nativeInputWillChange() {
+        NativeWindows.ForegroundGrant.invalidate()
+        for key in peers.compactMap({ $0.value.controlsNative ? $0.key : nil }) {
+            revoke(peer: key)
+        }
     }
 
     func revoke(peer: String) {
@@ -628,27 +690,31 @@ extension NativeWindows: WindowController {}
                         try automation.request(line, op: command.op, control: pipe)
                     }
                     let reply = try JSONDecoder().decode(ChromeReply.self, from: bytes)
-                    let advertise = try DispatchQueue.main.sync {
+                    let (advertise, advertiseNative) = try DispatchQueue.main.sync {
                         guard entry.control === pipe, !pipe.stopped else { throw CocoaError(.fileReadNoPermission) }
                         var proposed = entry.scope
                         try proposed.receive(command, reply: reply)
                         entry.scope = proposed
+                        entry.controlsNative = proposed.controlsNative
                         if reply.error != nil { entry.input.reset() }
                         entry.noteInputState(reply.states)
                         entry.prune()
-                        guard proposed.directInput, ["list", "select"].contains(command.op) else { return false }
-                        // The host may have disabled input while Chrome was responding.
-                        guard directInputEnabled else { throw CocoaError(.fileReadNoPermission) }
-                        return true
+                        guard ["list", "select"].contains(command.op) else { return (false, false) }
+                        // A switch can change while the controller is responding.
+                        guard !entry.inputRevoked, !proposed.directInput || directInputEnabled,
+                              !proposed.nativeInput || nativeInputEnabled else { throw CocoaError(.fileReadNoPermission) }
+                        return (proposed.directInput, proposed.nativeInput)
                     }
                     // Only the host confirms input capabilities. Older direct-input
                     // hosts disconnect on unknown actions, so opt in at selection.
-                    if advertise || reply.directInput != nil || reply.hover != nil || reply.cursor != nil {
+                    if advertise || advertiseNative || reply.directInput != nil ||
+                        reply.nativeInput != nil || reply.hover != nil || reply.cursor != nil {
                         guard var object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
                             throw CocoaError(.fileReadCorruptFile)
                         }
                         object["directInput"] = advertise ? true : nil
-                        object["hover"] = advertise && command.op == "select" ? true : nil
+                        object["nativeInput"] = advertiseNative ? true : nil
+                        object["hover"] = (advertise || advertiseNative) && command.op == "select" ? true : nil
                         object["cursor"] = nil
                         bytes = try JSONSerialization.data(withJSONObject: object)
                     }
