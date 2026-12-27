@@ -15,10 +15,26 @@ enum TrialTarget: String, CaseIterable {
         }
     }
 
+    // These public test strings are deliberately different. They are only
+    // evidence together with the user's confirmation of where they typed.
+    var marker: String? {
+        switch self {
+        case .feishu: return "ppf7264"
+        case .ide: return "ppi6391"
+        case .antigravity: return nil
+        }
+    }
+
+    func markerMatches(_ actual: String, count: Int) -> Bool {
+        guard let marker, count == marker.utf16.count else { return false }
+        return actual.utf8.elementsEqual(marker.utf8)
+    }
+
     static func scratchName(_ title: String) -> String? {
         let cleaned = title.trimmingCharacters(in: CharacterSet(charactersIn: "●• "))
-        guard let first = cleaned.components(separatedBy: " — ").first else { return nil }
-        let name = first.lowercased()
+        let name = [" — ", " - ", " – "].reduce(cleaned) { text, separator in
+            text.components(separatedBy: separator).first ?? text
+        }.lowercased()
         guard name.range(of: #"^(untitled|无标题|未命名)-[1-9][0-9]*\z"#, options: .regularExpression) != nil
         else { return nil }
         return name

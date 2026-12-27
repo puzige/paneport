@@ -199,6 +199,15 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32,
             for target in TrialTarget.allCases { inspect(target, exercise:false) }
             return
         }
+        let markers: [String:TrialTarget] = [
+            "check-search":.feishu, "check-ide":.ide,
+            "test-search":.feishu, "test-ide":.ide
+        ]
+        if let target = markers[op] {
+            guard markedTrial(target, exercise:op.hasPrefix("test-"), requestTree:target == .ide)
+            else { exit(3) }
+            return
+        }
         let actions: [String:TrialTarget] = ["search":.feishu,"scratch":.antigravity,"ide-scratch":.ide]
         guard let target = actions[op], inspect(target, exercise:true) else { exit(3) }
         print("foreground stable")

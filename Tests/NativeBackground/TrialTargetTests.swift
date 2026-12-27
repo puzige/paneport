@@ -5,6 +5,12 @@ import Foundation
         precondition(TrialTarget(rawValue: "com.google.antigravity-ide") == .ide)
         precondition(TrialTarget(rawValue: "com.google.antigravity") == .antigravity)
         let search = TrialTarget.feishu
+        precondition(search.markerMatches("ppf7264", count:7))
+        precondition(!search.markerMatches("ppf7264 ", count:7))
+        precondition(!search.markerMatches("ppf7264", count:6))
+        precondition(!TrialTarget.ide.markerMatches("ppf7264", count:7))
+        precondition(TrialTarget.ide.markerMatches("ppi6391", count:7))
+        precondition(!TrialTarget.antigravity.markerMatches("ppi6391", count:7))
         precondition(search.matches(role:"AXTextField", subrole:"AXSearchField", hints:["搜索"]))
         for role in ["AXTextArea","AXTextField","AXComboBox"] {
             precondition(!search.matches(role:role, subrole:nil, hints:["搜索"]))
@@ -17,6 +23,7 @@ import Foundation
                             windowDocument:window,fieldDocument:field)
             }
             precondition(test("● Untitled-1 — Editor","untitled:Untitled-1"))
+            precondition(test("Untitled-1 - Antigravity IDE","untitled:Untitled-1"))
             precondition(test("未命名-2","untitled:未命名-2"))
             precondition(!test("Untitled-1",nil))
             precondition(!test("Untitled-1","file:///Untitled-1"))
