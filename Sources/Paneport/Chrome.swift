@@ -31,7 +31,7 @@ import Cocoa
         if endpoint.peerID != nil {
             let local=try center.open(endpoint,kind:"control")
             direct=local
-            hint="远端窗口连接中断。请检查对方共享开关和 Chrome 自动化权限。"
+            hint="远端窗口连接中断。请检查对方共享开关和应用权限。"
             local.read.readabilityHandler = { [weak self] handle in
                 let bytes=handle.availableData
                 if bytes.isEmpty { handle.readabilityHandler=nil }
@@ -105,7 +105,7 @@ import Cocoa
         guard let end = buffer.firstIndex(of: 10) else { return }
         guard let callback = pending,
               let reply = try? JSONDecoder().decode(ChromeReply.self, from: buffer[..<end]) else {
-            hint = "无法解析远端窗口列表，请检查 Chrome 版本和 SSH 登录脚本。"
+            hint = "无法解析远端窗口列表，请检查两端的 Paneport 版本。"
             finish()
             return
         }

@@ -32,4 +32,9 @@ enum RemoteKeys {
         if flags.contains(.command) { mods.append(0xffeb) }
         return (symbol, mods)
     }
+
+    static func modifiers(_ flags: NSEvent.ModifierFlags) -> Int {
+        (flags.contains(.shift) ? 1 : 0) | (flags.contains(.control) ? 2 : 0)
+            | (flags.contains(.option) ? 4 : 0) | (flags.contains(.command) ? 8 : 0)
+    }
 }

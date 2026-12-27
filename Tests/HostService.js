@@ -14,11 +14,22 @@ while (true) {
         const n = pending.indexOf('\n')
         const cmd = JSON.parse(pending.slice(0,n))
         pending = pending.slice(n+1)
+        if (cmd.op === 'input') throw Error('Unexpected input on the script channel')
         if (cmd.op === 'select') ids = cmd.ids
         if (cmd.op === 'drop') ids = ids.filter(id => id !== cmd.id)
         const states = ids.map(id => ({ id, number:Number(id)+100, pid:17, clear:true, focus:true,
             box:{ x:40, y:40, width:800, height:600 } }))
+        if (cmd.op === 'select' && cmd.directInput === true) {
+            for (const state of states) Object.assign(state, {active:false, focus:false, popups:[], blocked:[]})
+        } else if (cmd.op === 'select') {
+            Object.assign(states[0], {active:true, clear:false, focus:false, blocked:[],
+                popups:[{number:121, layer:101, box:{x:60,y:60,width:20,height:15}}]})
+        }
         const response = cmd.op === 'list' ? {items} : {states}
+        // Only the host decides whether to advertise or accept direct input.
+        response.directInput = true
+        response.hover = cmd.op !== 'select'
+        response.cursor = 'crosshair'
         output.writeData($(JSON.stringify(response)+'\n').dataUsingEncoding($.NSUTF8StringEncoding))
     }
 }

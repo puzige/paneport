@@ -40,6 +40,14 @@ struct PickerPanel: View {
                             .buttonStyle(.plain).accessibilityLabel("关闭提示")
                     }.padding(12).background(.orange.opacity(0.09))
                 }
+                if let name = model.filteredAppName {
+                    HStack {
+                        Button { model.filteredAppID = nil } label: { Label("全部窗口", systemImage:"chevron.left") }
+                            .buttonStyle(.link)
+                        Text(name).font(.headline)
+                        Spacer()
+                    }.padding(.horizontal,26).padding(.top,14)
+                }
                 catalog
                 Divider()
                 footer
@@ -48,8 +56,16 @@ struct PickerPanel: View {
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .frame(minWidth:690,minHeight:470)
         .tint(accent)
+        .alert("屏幕共享密码", isPresented: Binding(
+            get: { !model.loginStorageIssue.isEmpty },
+            set: { if !$0 { model.loginStorageIssue = "" } }
+        )) { Button("知道了") { model.loginStorageIssue = "" } }
+          message: { Text(model.loginStorageIssue) }
         .sheet(isPresented:Binding(get:{ model.stage == .authenticating },set:{ _ in })) {
             SignIn(model:model)
+        }
+        .sheet(item:$model.inspecting) { item in
+            OriginalFrame(model:model, item:item)
         }
         .sheet(isPresented:$model.editing) {
             Setup(model:model, editing:true).frame(width:520,height:425)
@@ -89,7 +105,7 @@ struct PickerPanel: View {
                 .fixedSize(horizontal:true,vertical:false).help(model.device?.id ?? "选择 Mac")
             Spacer()
             Button { model.refresh() } label: { Image(systemName:"arrow.clockwise") }
-                .buttonStyle(IconAction()).keyboardShortcut("r").help("刷新窗口 ⌘R").accessibilityLabel("刷新窗口")
+                .buttonStyle(IconAction()).keyboardShortcut("r").help("刷新窗口列表和预览 ⌘R。新窗口不会自动加入当前选择。").accessibilityLabel("刷新窗口")
             Button { model.settings = true } label: { Image(systemName:"gearshape") }
                 .buttonStyle(IconAction()).keyboardShortcut(",").help("设置 ⌘,").accessibilityLabel("设置")
         }
@@ -118,37 +134,24 @@ struct PickerPanel: View {
     @ViewBuilder private var catalog: some View {
         if model.items.isEmpty {
             VStack(spacing:10) {
-                ChromeBadge(image:model.chromeIcon,size:58)
-                Text("没有可打开的 Chrome 窗口").font(.headline)
-                Text("请在远端打开普通窗口，取消最小化后刷新。").foregroundStyle(.secondary)
+                Image(systemName:"macwindow.on.rectangle").font(.system(size:44)).foregroundStyle(.secondary)
+                Text("没有可打开的窗口").font(.headline)
+                Text("请在共享端打开普通窗口并取消最小化，检查录屏和辅助功能权限后刷新。").foregroundStyle(.secondary)
                 Button("刷新") { model.refresh() }.padding(.top,6)
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
             ScrollView {
                 if model.mode == .windows {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:290,maximum:420), spacing:20)],spacing:22) {
-                        ForEach(model.items) { item in
+                        ForEach(model.visibleItems) { item in
                             WindowCard(item:item, model:model)
                         }
                     }.padding(.horizontal,26).padding(.vertical,24)
                 } else {
-                    HStack(alignment:.top) {
-                        Button { model.toggleAll() } label: {
-                            VStack(spacing:9) {
-                                ChromeBadge(image:model.chromeIcon,size:76)
-                                Text("Google Chrome").fontWeight(.medium)
-                                Text(model.canSelectAll ? "\(model.items.count) 个窗口" : "从 \(model.items.count) 个窗口中选择")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            .frame(width:170,height:160)
-                            .background(model.allSelected ? accent.opacity(0.08) : Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:15))
-                            .overlay { CardBorder(selected:model.allSelected) }
-                            .overlay(alignment:.topTrailing) {
-                                if model.canSelectAll { SelectionMark(selected:model.allSelected).padding(12) }
-                            }
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityAddTraits(model.allSelected ? .isSelected : [])
-                        Spacer()
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:176,maximum:255),spacing:18)],spacing:18) {
+                        ForEach(model.applications) { app in
+                            ApplicationCard(app: app, model: model)
+                        }
                     }.padding(26)
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -158,10 +161,10 @@ struct PickerPanel: View {
     private var footer: some View {
         HStack(spacing:14) {
             if model.mode == .application {
-                Text(model.canSelectAll ? "一次打开当前所有普通窗口" : "最多同时打开两个窗口，请选择具体窗口。")
+                Text("按应用打开列表中的窗口，最多 \(Selection.limit) 个")
                     .foregroundStyle(.secondary)
             } else if !model.items.isEmpty {
-                if model.canSelectAll {
+                if model.canSelectAll && model.filteredAppID == nil {
                     Button(model.allSelected ? "取消全选" : "全选") { model.toggleAll() }
                         .buttonStyle(.link)
                 }
@@ -210,6 +213,10 @@ private struct DesktopPanel: View {
                 Label(model.device?.displayName ?? "远端桌面", systemImage: "display")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                if let ms = model.firstFrameMS {
+                    Text("高性能 · 3840 × 2160").font(.caption).foregroundStyle(.secondary)
+                        .help("首帧 \(ms) 毫秒 · 1920 × 1080 点 · 2×")
+                }
                 if model.canSwitchToWindows {
                     Button("应用与窗口") { model.showWindows() }
                 }
@@ -233,7 +240,7 @@ private struct DesktopPanel: View {
 }
 
 struct IconAction: ButtonStyle {
-    @State private var hovered = false
+    @PaneportViewState private var hovered = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size:16, weight:.medium))
             .frame(width:30,height:30).contentShape(Rectangle())
@@ -242,14 +249,50 @@ struct IconAction: ButtonStyle {
     }
 }
 
-struct ChromeBadge: View {
-    let image: NSImage?
+struct ApplicationBadge: View {
+    let bundleID: String
+    private var image: NSImage? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
     let size: CGFloat
     var body: some View {
         Group {
             if let image { Image(nsImage:image).resizable().interpolation(.high) }
-            else { Image(systemName:"globe").resizable().foregroundStyle(.blue) }
+            else { Image(systemName:"macwindow").resizable().foregroundStyle(.blue) }
         }.scaledToFit().frame(width:size,height:size)
+    }
+}
+
+private struct ApplicationCard: View {
+    let app: ApplicationGroup
+    @ObservedObject var model: Workspace
+    @PaneportViewState private var hovered = false
+
+    var body: some View {
+        let selected = Set(model.chosen) == Set(app.ids)
+        let overflow = app.windows.count > Selection.limit
+        Button { model.chooseApplication(app) } label: {
+            VStack(spacing: 7) {
+                ApplicationBadge(bundleID: app.id, size: 64)
+                Text(app.name).font(.headline).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("\(app.windows.count) 个窗口")
+                    if overflow { Image(systemName:"chevron.right") }
+                }.font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12).frame(maxWidth: .infinity).frame(height: 162)
+            .background(selected ? accent.opacity(0.09) : Color(nsColor:.controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius:15))
+            .overlay { CardBorder(selected:selected) }
+            .overlay(alignment:.topTrailing) {
+                if !overflow { SelectionMark(selected:selected).padding(12) }
+            }
+            .shadow(color:.black.opacity(hovered ? 0.10 : 0.035), radius:hovered ? 7 : 3, y:2)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hovered = $0 }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(overflow ? "展开并选择窗口" : "打开当前窗口，不自动加入新窗口")
     }
 }
 
@@ -276,10 +319,10 @@ private struct SelectionMark: View {
 private struct WindowCard: View {
     let item: Item
     @ObservedObject var model: Workspace
-    @State private var hover = false
+    @PaneportViewState private var hover = false
     private var selected: Bool { model.chosen.contains(item.id) }
     private var atLimit: Bool { !selected && model.chosen.count >= Selection.limit }
-    private var title: String { item.title.isEmpty ? "Google Chrome" : item.title }
+    private var title: String { item.title.isEmpty ? item.applicationName : item.title }
 
     var body: some View {
         Button { model.toggle(item) } label: {
@@ -303,10 +346,10 @@ private struct WindowCard: View {
                         }
                 }
                 HStack(spacing:10) {
-                    ChromeBadge(image:model.chromeIcon,size:31)
+                    ApplicationBadge(bundleID:item.applicationID,size:31)
                     VStack(alignment:.leading,spacing:3) {
                         Text(title).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                        Text("Chrome   ·   \(String(item.width)) × \(String(item.height)) pt").font(.system(size:11)).foregroundStyle(.secondary)
+                        Text("\(item.applicationName)   ·   \(String(item.width)) × \(String(item.height)) pt").font(.system(size:11)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:4)
                     SelectionMark(selected:selected)
@@ -321,5 +364,76 @@ private struct WindowCard: View {
         .disabled(atLimit).opacity(atLimit ? 0.62 : 1)
         .accessibilityLabel(title).accessibilityAddTraits(selected ? .isSelected : [])
         .help(atLimit ? "请先取消选择一个窗口" : title)
+        .overlay(alignment:.topTrailing) {
+            if model.device?.peerID != nil, item.number != nil, item.pid != nil {
+                Button { model.inspecting = item } label: {
+                    Image(systemName:"plus.magnifyingglass")
+                        .frame(width:30,height:30).background(.regularMaterial, in:Circle())
+                }.buttonStyle(.plain).padding(9)
+                    .help("查看原始像素，不登录远端桌面").accessibilityLabel("查看原图")
+                    .disabled(model.waiting.contains(item.id))
+            }
+        }
+    }
+}
+
+// Select the property wrapper even on CLT installations lacking SwiftUIMacros.
+typealias PaneportViewState<T> = SwiftUI.State<T>
+
+private struct OriginalFrame: View {
+    @ObservedObject var model: Workspace
+    let item: Item
+    @Environment(\.displayScale) private var scale
+    @PaneportViewState private var image: CGImage?
+    @PaneportViewState private var loading = true
+    @PaneportViewState private var fit = true
+    @PaneportViewState private var refresh = 0
+
+    var body: some View {
+        VStack(spacing:0) {
+            HStack(spacing:12) {
+                ApplicationBadge(bundleID:item.applicationID, size:28)
+                VStack(alignment:.leading,spacing:2) {
+                    Text(item.applicationName).font(.headline)
+                    Text("静态预览 · 不发送输入").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let image {
+                    Text("\(String(image.width)) × \(String(image.height)) px").font(.caption.monospacedDigit())
+                    Picker("缩放", selection:$fit) {
+                        Text("适应").tag(true)
+                        Text("1:1").tag(false)
+                    }.pickerStyle(.segmented).labelsHidden().frame(width:108)
+                }
+                Button { refresh += 1 } label: { Image(systemName:"arrow.clockwise") }
+                    .disabled(loading).help("重新获取这一帧")
+                Button("完成") { model.inspecting = nil }.keyboardShortcut(.cancelAction)
+            }.padding(16)
+            Divider()
+            Group {
+                if loading { ProgressView() }
+                else if let image {
+                    if fit {
+                        Image(decorative:image,scale:scale).resizable().scaledToFit().padding(12)
+                    } else {
+                        ScrollView([.horizontal,.vertical]) {
+                            Image(decorative:image,scale:scale).interpolation(.none)
+                                .frame(width:CGFloat(image.width)/scale,height:CGFloat(image.height)/scale)
+                        }
+                    }
+                } else {
+                    ContentUnavailableView("原图不可用",systemImage:"photo",
+                        description:Text("请关闭预览并刷新窗口列表，确认共享仍然有效。"))
+                }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity).background(.quaternary.opacity(0.35))
+        }.frame(width:660,height:430)
+        .task(id: refresh) {
+            loading = true
+            image = nil
+            let frame = await model.originalFrame(item)
+            guard !Task.isCancelled else { return }
+            image = frame
+            loading = false
+        }
     }
 }

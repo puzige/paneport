@@ -25,9 +25,10 @@ struct PairingPrompt {
 
 @MainActor final class DeviceCenter: ObservableObject {
     static let shared = DeviceCenter()
-    static let service = "_paneport._tcp"
+    static let service = "_paneport-dev._tcp"
     static let localName = clean(Host.current().localizedName ?? "Mac")
     private static let storeKey = "paneport.approvedPeers.v1"
+    private static let sharingKey = "paneport.sharingEnabledOnLaunch.v1"
 
     @Published private(set) var sharing = false
     @Published var message = ""
@@ -52,8 +53,9 @@ struct PairingPrompt {
     private var listener: NWListener?
     @Published private(set) var opening = false
     private var shareGeneration = 0
+    private var sharingError: String?
     private var links: [UUID: PeerLink] = [:]
-    private let host = HostService()
+    private let host: HostService
     private var waiting: PeerLink?
     private var pendingInvitation = false
     private weak var pendingLink: PeerLink?
@@ -63,9 +65,11 @@ struct PairingPrompt {
 
     init(
         defaults: UserDefaults = .standard, identity: PeerIdentity? = nil,
-        port: NWEndpoint.Port = 48737, announce: Bool = true,
-        captureAuthorized: @escaping () -> Bool = CGPreflightScreenCaptureAccess
+        port: NWEndpoint.Port = 48747, announce: Bool = true,
+        captureAuthorized: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+        host: HostService? = nil
     ) {
+        self.host = host ?? HostService()
         self.captureAuthorized = captureAuthorized
         self.defaults = defaults
         self.identity = identity
@@ -131,6 +135,8 @@ struct PairingPrompt {
         host.revoke(peer: mac.id)
         onRemoval(mac.id)
     }
+
+    func revokeBackgroundInput() { host.revokeInput() }
 
     func refreshPermissions() { captureAllowed = CGPreflightScreenCaptureAccess() }
     func requestCapture() {
@@ -207,19 +213,43 @@ struct PairingPrompt {
         return settings
     }
 
+    private(set) var sharingEnabledOnLaunch: Bool {
+        get { defaults.bool(forKey: Self.sharingKey) }
+        set { defaults.set(newValue, forKey: Self.sharingKey) }
+    }
+
+    func restoreSharingIfNeeded() {
+        if sharingEnabledOnLaunch { setSharing(true) }
+    }
+
+    // Quitting or losing the listener must preserve the user's choice.
+    private func stopListener() {
+        shareGeneration += 1
+        opening = false
+        listener?.cancel()
+        listener = nil
+        sharing = false
+        for link in Array(links.values) where link.inbound { link.close() }
+        host.stop()
+    }
+
+    private func sharingFailed(_ reason: String) {
+        stopListener()
+        sharingError = reason
+        message = reason
+    }
+
     func setSharing(_ enable: Bool) {
         if !enable {
-            shareGeneration += 1
-            opening = false
-            listener?.cancel()
-            listener = nil
-            sharing = false
-            for link in Array(links.values) where link.inbound { link.close() }
-            host.stop()
+            sharingEnabledOnLaunch = false
+            if message == sharingError { message = "" }
+            sharingError = nil
+            stopListener()
             return
         }
         guard listener == nil, !opening else { return }
         opening = true
+        sharingError = nil
         message = ""
         let generation = shareGeneration
         Task {
@@ -241,11 +271,11 @@ struct PairingPrompt {
                         guard let self, let server, self.listener === server else { return }
                         switch state {
                         case .ready:
+                            self.sharingEnabledOnLaunch = true
                             self.opening = false
                             self.sharing = true
                         case .failed, .waiting:
-                            self.setSharing(false)
-                            self.message = "无法开启共享，请检查本地网络权限或退出其他 Paneport 实例后重试。"
+                            self.sharingFailed("无法开启共享，请检查本地网络权限或退出其他 Paneport 实例后重试。")
                         default: break
                         }
                     }
@@ -263,14 +293,13 @@ struct PairingPrompt {
                 server.start(queue: .main)
             } catch {
                 guard generation == shareGeneration else { return }
-                opening = false
-                message = (error as? PeerFailure)?.localizedDescription ?? "无法开启共享，请检查网络后重试。"
+                sharingFailed((error as? PeerFailure)?.localizedDescription ?? "无法开启共享，请检查网络后重试。")
             }
         }
     }
 
     func stop() {
-        setSharing(false)
+        stopListener()
         browser?.cancel()
         browser = nil
         scanning = false

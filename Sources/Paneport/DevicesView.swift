@@ -18,13 +18,15 @@ private enum DevicePage: String, CaseIterable {
 struct DevicesView: View {
     @ObservedObject var model: Workspace
     @ObservedObject private var center = DeviceCenter.shared
-    @State private var page: DevicePage = .mine
-    @State private var adding = false
-    @State private var removing: KnownMac?
-    @State private var pairAgain = false
-    @State private var address = ""
-    @State private var entireScreen = false
-    @State private var account = ""
+    @PaneportViewState private var page: DevicePage = .mine
+    @AppStorage("directInputEnabled") private var directInputEnabled = false
+    @PaneportViewState private var inputAllowed = false
+    @PaneportViewState private var adding = false
+    @PaneportViewState private var removing: KnownMac?
+    @PaneportViewState private var pairAgain = false
+    @PaneportViewState private var address = ""
+    @PaneportViewState private var entireScreen = false
+    @PaneportViewState private var account = ""
 
     var body: some View {
         Group {
@@ -65,10 +67,10 @@ struct DevicesView: View {
             }) { page = .mine }
         }
         .onChange(of: page) { _, value in
-            if value == .sharing { center.refreshPermissions() }
+            if value == .sharing { center.refreshPermissions(); inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if page == .sharing { center.refreshPermissions() }
+            if page == .sharing { center.refreshPermissions(); inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted() }
         }
         .alert(removalTitle, isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                presenting: removing) { mac in
@@ -89,7 +91,10 @@ struct DevicesView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 9) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 34, height: 34)
-                Text("Paneport").font(.system(size: 17, weight: .semibold))
+                VStack(alignment:.leading) {
+                    Text("Paneport").font(.system(size: 17, weight: .semibold))
+                    Text("PREVIEW  0.4").font(.caption2.weight(.semibold)).foregroundStyle(.tint)
+                }
             }
             .padding(.leading, 7).frame(height: 64)
             ForEach(DevicePage.allCases, id: \.self) { tab in
@@ -246,6 +251,11 @@ struct DevicesView: View {
                                 Button("请求访问") { pair(peer) }
                             }
                             Menu {
+                                if model.hasLogin(mac.id) {
+                                    Button("下次连接时更改密码…") { model.changeLogin(mac) }
+                                    Button("忘记密码") { model.forgetLogin(mac.id) }
+                                    Divider()
+                                }
                                 Button("重新配对…") { remove(mac, thenPair: true) }
                                 Button("移除配对…", role: .destructive) { remove(mac) }
                             } label: {
@@ -329,20 +339,24 @@ struct DevicesView: View {
                     Image(systemName: "desktopcomputer").font(.system(size: 27)).foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(DeviceCenter.localName).font(.headline).lineLimit(1).truncationMode(.middle)
-                        Text(center.opening ? "正在开启共享…" : center.sharing ? "共享已开启" : "共享已关闭")
+                        Text(center.opening ? "正在开启共享…" : center.sharing ? "共享已开启" : center.sharingEnabledOnLaunch ? "未能恢复共享" : "共享已关闭")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if center.opening {
                         ProgressView().controlSize(.small)
                         Button("取消") { center.setSharing(false) }
+                    } else if !center.sharing && center.sharingEnabledOnLaunch {
+                        Button("停止自动恢复") { center.setSharing(false) }
+                        Button("重试") { center.setSharing(true) }
                     } else {
                         Toggle("共享这台 Mac", isOn: Binding(get: { center.sharing }, set: { center.setSharing($0) }))
                             .toggleStyle(.switch).labelsHidden()
                     }
                 }
-                Text(center.sharing ? "关闭后停止应用与窗口共享。已登录的屏幕共享需单独断开。"
-                     : "授权的设备可获取本机账户短名称，查看并调整普通 Chrome 窗口。访问桌面仍需登录。")
+                Text("开启共享后，已获准访问本机的配对设备可获取账户短名称。每次刷新会自动列出可核验的普通窗口。即使还没登录桌面，对方也能查看窗口标题和画面、移动窗口或调整大小。共享前请关闭敏感窗口。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("下次打开 Paneport 时会自动恢复已开启的共享。关闭共享后，已登录的桌面需单独断开。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
                 HStack {
@@ -355,6 +369,21 @@ struct DevicesView: View {
                 HStack {
                     permission("屏幕共享", detail: "共享整个屏幕或使用远端键鼠时，请在系统设置中开启。")
                     settingsButton("com.apple.Sharing-Settings.extension", label: "打开共享设置")
+                }
+                if !inputAllowed {
+                    HStack {
+                        permission("辅助功能", detail: "列出和调整普通应用窗口、在后台操作 Chrome 需要此权限。")
+                        settingsButton("com.apple.preference.security?Privacy_Accessibility", label: "打开辅助功能设置")
+                    }
+                }
+                Divider()
+                HStack {
+                    permission("后台操作 Chrome", detail: "开启后，已授权设备能直接向所选 Chrome 普通窗口发送点击和文字，无需再验证屏幕共享密码。更改后请刷新窗口列表。")
+                    Toggle("后台操作 Chrome", isOn: Binding(get: { directInputEnabled }, set: { enabled in
+                        directInputEnabled = enabled
+                        if !enabled { center.revokeBackgroundInput() }
+                        inputAllowed = directInputEnabled ? DirectInput.authorized : AXIsProcessTrusted()
+                    })).toggleStyle(.switch).labelsHidden()
                 }
                 let clients = center.devices.filter { $0.canConnectHere }
                 if !clients.isEmpty {
@@ -407,6 +436,7 @@ struct DevicesView: View {
     private func removalEffect(_ mac: KnownMac) -> String {
         var result = mac.canConnectHere ? "这台设备将无法再通过 Paneport 访问本机的应用与窗口。" : ""
         if mac.canBrowse && !pairAgain { result += "你需要重新配对才能浏览对方的窗口。" }
+        if model.hasLogin(mac.id) { result += "本机将忘记已存的屏幕共享密码。" }
         if pairAgain { result += "移除后，请从附近的 Mac 中选择设备并再次配对。" }
         return result + "已登录的屏幕共享需单独断开。"
     }
@@ -425,8 +455,8 @@ struct DevicesView: View {
                 .background(.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                 .accessibilityLabel("配对码 " + prompt.code.map { String($0) }.joined(separator: " "))
             Text(prompt.incoming
-                ? "共享期间，对方可获取本机账户短名称，查看普通 Chrome 窗口的标题和画面，并移动或缩放窗口。访问桌面仍需登录。"
-                : "配对后，对方开启共享时，你可以查看对方普通 Chrome 窗口的标题和画面、移动窗口并调整大小。")
+                ? "共享期间，对方可获取本机账户短名称，自动列出可核验的普通窗口，查看标题和画面，并移动或缩放窗口。访问桌面仍需登录。"
+                : "对方开启共享后，你可以查看可核验的普通窗口标题和画面、移动窗口并调整大小。刷新列表可查看新窗口。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if prompt.confirmed {
                 HStack {

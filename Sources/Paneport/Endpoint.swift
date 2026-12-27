@@ -27,7 +27,7 @@ struct Endpoint: Codable, Hashable, Identifiable {
 
     var sshArguments: [String] {
         precondition(valid && peerID == nil)
-        return ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+        return ["-T", "-oBatchMode=yes", "-oUseKeychain=no", "-oStrictHostKeyChecking=yes",
                 "-oConnectTimeout=6", "-oConnectionAttempts=1", "-oServerAliveInterval=5",
                 "-oServerAliveCountMax=2", "-oClearAllForwardings=yes", "-oForwardAgent=no",
                 "-oForwardX11=no", "-oControlMaster=no", "-oControlPath=none",

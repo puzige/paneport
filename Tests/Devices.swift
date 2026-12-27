@@ -18,6 +18,8 @@ import Network
         return relay
     }
 
+    func revokeInput() {}
+
     func revoke(peer: String) {
         if peers.remove(peer) != nil { Self.opened.removeValue(forKey: peer)?.close() }
     }
@@ -51,6 +53,72 @@ import Network
         server.setSharing(true)
         try await wait("loopback listener") { server.sharing && server.listeningPort != nil }
         return server.listeningPort!
+    }
+
+    static func checkSharingRestoration(_ identity: PeerIdentity, defaults: UserDefaults,
+                                        other: UserDefaults) async throws {
+        func make(_ port: NWEndpoint.Port = .any) -> DeviceCenter {
+            DeviceCenter(defaults: defaults, identity: identity, port: port, announce: false)
+        }
+        func expectOffAfterRestart() throws {
+            let next = make()
+            next.restoreSharingIfNeeded()
+            guard !next.sharingEnabledOnLaunch, !next.opening, !next.sharing else {
+                throw Failure("Sharing restarted without an active preference")
+            }
+        }
+        try expectOffAfterRestart()
+
+        // Reserve a loopback port to simulate a failure without changing system permissions.
+        let blocker = DeviceCenter(defaults: other, identity: identity, port: .any, announce: false)
+        defer { blocker.setSharing(false) }
+        let occupiedPort = try await listen(blocker)
+        let blocked = make(occupiedPort)
+        defer { blocked.stop() }
+        blocked.setSharing(true)
+        try await wait("failed first start") { !blocked.opening }
+        guard !blocked.sharing, !blocked.message.isEmpty else { throw Failure("Expected a port conflict") }
+        try expectOffAfterRestart()
+
+        let first = make()
+        first.setSharing(true)
+        guard first.opening, !first.sharing, !make().sharingEnabledOnLaunch else {
+            throw Failure("Sharing persisted before the listener was ready")
+        }
+        try await wait("first sharing attempt") { first.sharing && first.listeningPort != nil }
+        first.stop()
+        let restored = make()
+        restored.restoreSharingIfNeeded()
+        try await wait("restored sharing") { restored.sharing && restored.listeningPort != nil }
+        restored.stop()
+
+        let failed = make(occupiedPort)
+        defer { failed.stop() }
+        failed.restoreSharingIfNeeded()
+        try await wait("failed restore") { !failed.opening }
+        guard !failed.sharing, failed.listeningPort == nil, !failed.message.isEmpty,
+              failed.sharingEnabledOnLaunch, make().sharingEnabledOnLaunch else {
+            throw Failure("Restore failure lost the preference or reported sharing")
+        }
+        failed.setSharing(false)
+        guard failed.message.isEmpty else { throw Failure("Stale restore failure") }
+        try expectOffAfterRestart()
+
+        _ = try await listen(first)
+        first.stop()
+        let cancelled = make()
+        cancelled.restoreSharingIfNeeded()
+        guard cancelled.opening, !cancelled.sharing else { throw Failure("Restore not pending") }
+        cancelled.setSharing(false)
+        try expectOffAfterRestart()
+
+        _ = try await listen(first)
+        first.setSharing(false)
+        guard !first.sharing, first.listeningPort == nil, !cancelled.sharing,
+              !cancelled.opening, cancelled.listeningPort == nil else {
+            throw Failure("Cancelled or stopped listener remained active")
+        }
+        try expectOffAfterRestart()
     }
 
     static func invite(_ client: DeviceCenter, _ server: DeviceCenter) async throws {
@@ -158,6 +226,8 @@ import Network
         func client(_ key: PeerIdentity, _ port: NWEndpoint.Port, _ store: Int) -> DeviceCenter {
             DeviceCenter(defaults: stores[store], identity: key, port: port, announce: false, captureAuthorized: { true })
         }
+
+        try await checkSharingRestoration(host, defaults: stores[0], other: stores[1])
 
         // Exercise both refusal directions and withdrawal of an already sent
         // confirmation. A second network round trip lets the first message arrive.
@@ -314,6 +384,6 @@ import Network
         try await denied { _ = try await viewerA.screenEndpoint(remote) }
         try await denied { _ = try await viewerA.screenAddress(remote) }
         try await denied { _ = try viewerA.open(endpoint, kind: "control") }
-        print("Pairing, screen authentication, refusal, saved permissions, control relay and selective revocation passed")
+        print("Sharing restoration, pairing, screen authentication, refusal, saved permissions, control relay and selective revocation passed")
     }
 }

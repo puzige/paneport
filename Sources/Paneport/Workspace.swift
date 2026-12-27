@@ -2,6 +2,58 @@ import AppKit
 import SwiftUI
 import Network
 
+/// The high-performance login can temporarily remove windows while the
+/// virtual display is attaching. Retry a missing subset, never a changed set.
+/// This state belongs only to the login that started with this selection.
+@MainActor final class LoginCatalog {
+    enum Decision { case open, retry, reselect }
+
+    let device: Endpoint
+    let mode: PickMode
+    let ids: [String]
+    private let expected: [Item]
+    private var delays: ArraySlice<Duration> = [.milliseconds(250), .milliseconds(500),
+                                               .seconds(1), .milliseconds(1500)]
+    private var task: Task<Void, Never>?
+
+    init(device: Endpoint, mode: PickMode, selection: Selection, items: [Item]) {
+        self.device = device
+        self.mode = mode
+        ids = selection.ids
+        expected = items.filter { selection.ids.contains($0.id) }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+
+    func receive(_ items: [Item], selection: Selection, refresh: @escaping @MainActor () -> Void) -> Decision {
+        cancel()
+        guard selection.ids == ids, expected.count == ids.count,
+              selection.fits(expected.map(\.id)) else { return .reselect }
+        if ApplicationGroup.unchanged(expected, in: items, wholeApps: mode == .application),
+           selection.fits(items.map(\.id)) { return .open }
+
+        let bundles = Set(expected.map(\.applicationID))
+        let relevant = items.filter {
+            ids.contains($0.id) || (mode == .application && bundles.contains($0.applicationID))
+        }
+        let found = Set(relevant.map(\.identity))
+        guard device.peerID != nil, relevant.count == found.count,
+              found.isStrictSubset(of: Set(expected.map(\.identity))),
+              expected.contains(where: { !$0.isChrome && $0.number != nil && $0.pid != nil && !found.contains($0.identity) }),
+              let delay = delays.popFirst() else { return .reselect }
+
+        task = Task { @MainActor in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            refresh()
+        }
+        return .retry
+    }
+}
+
 @MainActor final class Workspace: ObservableObject {
     enum Stage { case setup, browsing, picker, authenticating, connecting, streaming, desktop }
     enum ScreenClient: String { case embedded, apple }
@@ -10,9 +62,14 @@ import Network
     }
     @Published private(set) var desktop: DesktopView?
     @Published private(set) var desktopLogin = false
+    @Published private(set) var firstFrameMS: Int?
     // A typed screen address is not an SSH profile and must never trigger SSH.
     private var screenOnly = false
     private var loginOrigin: Stage = .setup
+    private let logins = ScreenLogins()
+    private var automaticLogin = false
+    @Published private(set) var loginHint = ""
+    @Published var loginStorageIssue = ""
     var canSwitchToWindows: Bool { !screenOnly && stage == .desktop && connected }
 
     @Published var stage: Stage = .setup
@@ -23,6 +80,7 @@ import Network
     @Published var active: [Item] = []
     @Published var selection = Selection()
     @Published var previews: [String: CGImage] = [:]
+    @Published var inspecting: Item?
     @Published var waiting: Set<String> = []
     @Published var notice = ""
     @Published var status = ""
@@ -37,13 +95,28 @@ import Network
     private var browser: Chrome?
     private var access: NWConnection?
     private var epoch = 0
-    private var wantsOpen = false
-    private var pendingApplication: Set<String>?
+    private var pendingSelection: LoginCatalog? {
+        didSet { oldValue?.cancel() }
+    }
+    private var changeLoginFor: String?
     private let profilesKey = "savedDestinations"
-    let chromeIcon: NSImage? = {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
-    }()
+    @Published var filteredAppID: String?
+    var filteredAppName: String? { applications.first { $0.id == filteredAppID }?.name }
+    var visibleItems: [Item] { items.filter { filteredAppID == nil || filteredAppID == $0.applicationID } }
+    var applications: [ApplicationGroup] { ApplicationGroup.groups(items) }
+
+    func chooseApplication(_ app: ApplicationGroup) {
+        guard stage == .picker, mode == .application else { return }
+        if app.ids.count > Selection.limit {
+            pickMode(.windows)
+            filteredAppID = app.id
+            notice = "这个应用有 \(app.ids.count) 个窗口，请从中选择最多 \(Selection.limit) 个。"
+        } else if Set(chosen) == Set(app.ids) {
+            selection.clear()
+        } else {
+            selection.selectAll(app.ids)
+        }
+    }
 
     init() {
         if let data = UserDefaults.standard.data(forKey:profilesKey),
@@ -51,10 +124,11 @@ import Network
             devices = profiles.filter { $0.valid && $0.peerID == nil }
             device = devices.first
         }
+        session.onFirstVideo = { [weak self] elapsed in self?.firstFrameMS = elapsed }
         session.onStatus = { [weak self] text in self?.status = text }
         session.onNotice = { [weak self] text in
             guard let self else { return }
-            self.wantsOpen = false
+            self.pendingSelection = nil
             self.notice = text
             if self.stage == .connecting { self.stage = .picker; self.showPanel() }
         }
@@ -81,17 +155,28 @@ import Network
                 self.hidePanel()
             }
         }
+        session.onAuthenticationFailure = { [weak self] in
+            guard let self else { return }
+            self.lookup = nil
+            self.connected = false
+            self.pendingSelection = nil
+            self.loginHint = self.automaticLogin ? "自动登录未通过，请核对账户或输入新密码。" : "远端未接受登录，请核对账户和共享权限。"
+            self.automaticLogin = false
+            self.stage = .authenticating
+            self.showPanel()
+        }
         session.onError = { [weak self] message in
             guard let self else { return }
             self.lookup?.cancel()
             self.lookup = nil
             self.connected = false
+            self.firstFrameMS = nil
+            self.automaticLogin = false
             if self.desktop != nil { self.settings = false }
             self.desktop = nil
             self.desktopLogin = false
             self.active = []
-            self.wantsOpen = false
-            self.pendingApplication = nil
+            self.pendingSelection = nil
             self.stage = self.items.isEmpty ? .setup : .picker
             self.notice = message
             self.changed()
@@ -105,7 +190,7 @@ import Network
     var allSelected: Bool { canSelectAll && chosen.count == items.count }
 
     func pickMode(_ value: PickMode) {
-        if mode != value { mode = value; selection.clear() }
+        if mode != value { mode = value; selection.clear(); filteredAppID = nil; notice = "" }
     }
 
     func toggle(_ item: Item) {
@@ -142,12 +227,14 @@ import Network
     }
 
     private func clearPreviews() {
+        inspecting = nil
         epoch &+= 1
         previews.removeAll()
         waiting.removeAll()
     }
 
     func disconnect() {
+        filteredAppID = nil
         lookup?.cancel()
         lookup=nil
         access?.cancel()
@@ -155,6 +242,9 @@ import Network
         browser?.stop()
         browser = nil
         session.disconnect()
+        firstFrameMS = nil
+        automaticLogin = false
+        loginHint = ""
         if desktop != nil { settings = false }
         desktop = nil
         screenOnly = false
@@ -164,8 +254,7 @@ import Network
         active = []
         connected = false
         selection.clear()
-        pendingApplication = nil
-        wantsOpen = false
+        pendingSelection = nil
         stage = .setup
         notice = ""
         status = ""
@@ -234,7 +323,7 @@ import Network
         status = ""
         desktopLogin = true
         loginOrigin = stage == .picker ? .picker : .setup
-        stage = .authenticating
+        prepareLogin()
     }
 
     func cancelLogin() {
@@ -252,8 +341,7 @@ import Network
         if !connected { beginDesktopLogin(device); return }
         clearPreviews()
         selection.clear()
-        wantsOpen = false
-        pendingApplication = nil
+        pendingSelection = nil
         items = []
         stage = .connecting
         status = "正在切换到桌面…"
@@ -334,7 +422,7 @@ import Network
             ch.send(["op":"list"]) { [weak self, weak ch] reply in
                 guard let self, let ch, self.browser === ch else { return }
                 guard reply.error == nil, let list = reply.items else {
-                    self.browseFailed("无法获取窗口。请检查远端 Chrome 的自动化权限。")
+                    self.browseFailed("无法获取窗口。请检查共享端的录屏和辅助功能权限。")
                     return
                 }
                 ch.stop()
@@ -387,6 +475,7 @@ import Network
     }
 
     private func browseFailed(_ message: String) {
+        pendingSelection = nil
         access?.cancel()
         access = nil
         browser?.stop()
@@ -400,7 +489,7 @@ import Network
         guard let device else { return }
         if !connected { browse(device); return }
         notice = ""
-        wantsOpen = false
+        pendingSelection = nil
         active = []
         clearPreviews()
         selection.clear()
@@ -434,6 +523,20 @@ import Network
         }
     }
 
+    func originalFrame(_ item: Item) async -> CGImage? {
+        guard stage == .picker, let device, device.peerID != nil,
+              inspecting == item, items.contains(item),
+              let number = item.number, let pid = item.pid,
+              let channel = try? DeviceCenter.shared.open(device, kind:"frame", number:number, pid:pid)
+        else { return nil }
+        let generation = epoch
+        let result = await withTaskCancellationHandler {
+            await Task.detached(priority:.userInitiated) { Thumbnails.original(channel) }.value
+        } onCancel: { channel.close() }
+        guard !Task.isCancelled, generation == epoch, inspecting == item else { return nil }
+        return result
+    }
+
     func requestOpen() {
         guard canOpen else { return }
         notice = ""
@@ -444,17 +547,83 @@ import Network
         } else {
             desktopLogin = false
             loginOrigin = .picker
-            stage = .authenticating
+            prepareLogin()
         }
     }
 
-    func signIn(_ secret: String) {
-        guard let device, !secret.isEmpty, stage == .authenticating else { return }
+    private var loginID: ScreenLoginID? {
+        guard let device, let id = device.peerID,
+              let mac = DeviceCenter.shared.devices.first(where: { $0.id == id && $0.canBrowse })
+        else { return nil }
+        return ScreenLoginID(device, localID: mac.localID)
+    }
+
+    var canRememberLogin: Bool { ScreenLogins.canPersist && loginID != nil }
+    var rememberByDefault: Bool { canRememberLogin && (loginID.map(logins.matches) ?? false) }
+
+    func hasLogin(_ peer: String) -> Bool { logins.hasRecord(peer) }
+
+    func changeLogin(_ mac: KnownMac) {
+        guard !connected, stage == .setup, mac.canBrowse, !DeviceCenter.shared.busy else { return }
+        changeLoginFor = mac.id
+        notice = "下次连接这台 Mac 时请输入新密码。登录成功后才会更新。"
+    }
+
+    func forgetLogin(_ peer: String) {
+        if changeLoginFor == peer { changeLoginFor = nil }
+        logins.forget(peer) { [weak self] removed in
+            self?.objectWillChange.send()
+            if !removed {
+                self?.loginStorageIssue = "已停用自动登录，但未能移除本机加密记录。请检查文件权限后重试。"
+            }
+        }
+    }
+
+    private func prepareLogin() {
+        loginHint = ""
+        if let id = loginID, id.peer == changeLoginFor {
+            loginHint = "登录成功后更新本机保存的密码。取消勾选会忘记原密码。"
+            stage = .authenticating
+            return
+        }
+        guard canRememberLogin, let id = loginID, logins.matches(id) else {
+            stage = .authenticating
+            return
+        }
+        stage = .connecting
+        status = "正在准备登录…"
+        lookup = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let value: String?
+            do { value = try await self.logins.read(id) }
+            catch { value = nil }
+            guard !Task.isCancelled, self.stage == .connecting else { return }
+            self.lookup = nil
+            guard self.loginID == id else {
+                self.browseFailed(PeerFailure.trust.localizedDescription)
+                return
+            }
+            guard let value, !value.isEmpty, self.logins.matches(id) else {
+                self.loginHint = "无法读取已存密码，请手动登录。"
+                self.stage = .authenticating
+                return
+            }
+            self.connect(value, remember: false, automatic: true)
+        }
+    }
+
+    func signIn(_ secret: String, remember: Bool) {
+        guard stage == .authenticating, !secret.isEmpty else { return }
+        connect(secret, remember: remember, automatic: false)
+    }
+
+    private func connect(_ secret: String, remember: Bool, automatic: Bool) {
+        guard let device else { return }
         stage = .connecting
         status = "正在建立高性能连接…"
         let isDesktop = desktopLogin
-        wantsOpen = !isDesktop
-        pendingApplication = !isDesktop && mode == .application ? Set(chosen) : nil
+        pendingSelection = isDesktop ? nil : LoginCatalog(device: device, mode: mode,
+                                                         selection: selection, items: items)
         clearPreviews()
         if let id=device.peerID {
             guard let mac=DeviceCenter.shared.devices.first(where: { $0.id == id }) else {
@@ -470,7 +639,29 @@ import Network
                         self.browseFailed("对方的地址或账户已更改，请重新选择设备。")
                         return
                     }
-                    self.session.connect(target,password:secret, desktop:isDesktop)
+                    guard let scope = self.loginID, scope.peer == mac.id,
+                          !automatic || self.logins.matches(scope) else {
+                        self.browseFailed(PeerFailure.trust.localizedDescription)
+                        return
+                    }
+                    self.automaticLogin = automatic
+                    let saveValue = remember && self.canRememberLogin ? secret : nil
+                    self.session.connect(target, password: secret, desktop: isDesktop) { [weak self] in
+                        guard let self else { return }
+                        self.automaticLogin = false
+                        guard !automatic, self.loginID == scope else { return }
+                        if self.changeLoginFor == scope.peer { self.changeLoginFor = nil }
+                        if let saveValue {
+                            self.logins.save(saveValue, for: scope) { [weak self] saved in
+                                self?.objectWillChange.send()
+                                if !saved {
+                                    self?.loginStorageIssue = "未能在这台 Mac 上加密保存密码。下次连接时请手动登录。"
+                                }
+                            }
+                        } else if self.logins.matches(scope) {
+                            self.forgetLogin(scope.peer)
+                        }
+                    }
                 } catch {
                     guard let self,!Task.isCancelled else { return }
                     self.lookup=nil
@@ -486,21 +677,34 @@ import Network
         connected = true
         desktopLogin = false
         active = []
-        items = catalog
-        changed()
-        let ids = catalog.map(\.id)
-        if wantsOpen {
-            wantsOpen = false
-            let sameApplication = pendingApplication == nil || pendingApplication == Set(ids)
-            pendingApplication = nil
-            if sameApplication && selection.fits(ids) {
+        filteredAppID = nil
+        if let pending = pendingSelection {
+            var decision = LoginCatalog.Decision.reselect
+            if stage == .connecting, mode == pending.mode, device == pending.device {
+                decision = pending.receive(catalog, selection: selection) { [weak self, weak pending] in
+                    guard let self, let pending, self.pendingSelection === pending,
+                          self.stage == .connecting, self.connected, self.device == pending.device,
+                          self.mode == pending.mode, self.chosen == pending.ids else { return }
+                    self.session.refresh()
+                }
+            }
+            if decision == .retry {
+                status = "正在等待远端显示器就绪…"
+                return
+            }
+            pendingSelection = nil
+            if decision == .open {
+                items = catalog
                 stage = .connecting
                 status = "正在打开窗口…"
-                session.open(ids:chosen)
+                changed()
+                session.open(ids: pending.ids)
                 return
             }
             notice = "远端窗口已变化，请重新选择。"
         }
+        items = catalog
+        changed()
         selection.clear()
         stage = .picker
         startPreviews()
@@ -508,5 +712,6 @@ import Network
     }
     func reveal(_ id: String) { session.reveal(id:id) }
     func close(_ id: String) { session.close(id:id) }
+    var directInput: Bool { session.directInput }
     func switchInput() { session.switchInput() }
 }

@@ -5,7 +5,8 @@ import shutil
 import subprocess
 import sys
 
-engine, stage = map(Path, sys.argv[1:])
+smoke = sys.argv[3:] == ["--picker-smoke"]
+engine, stage = map(Path, sys.argv[1:3])
 output = stage / "Paneport.app/Contents"
 build = engine / "scratch/arm64-apple-macosx/debug"
 plan = json.loads((build / "description.json").read_text())
@@ -50,7 +51,7 @@ extension Foundation.Bundle {{
 
 # Reuse the capture core. Exclude the standalone host UI and Unix listener.
 bridge = stage / "Capture.h"
-bridge.write_text("#include <stdint.h>\nvoid paneportCapture(int, uint32_t, int32_t, int);\n")
+bridge.write_text("#include <stdint.h>\nvoid paneportCapture(int, uint32_t, int32_t, int, const char *);\n")
 for name in ["Host", "Video"]:
     obj = stage / f"Capture{name}.o"
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-O2", "-DPANEPORT_EMBEDDED",
@@ -66,9 +67,28 @@ for arg in command["otherArguments"]:
         flags.extend(["-Xcc", arg])
 
 sources = sorted(Path("Sources/Paneport").glob("*.swift"))
-subprocess.run(["swiftc", *target, "-O", "-module-name", "Paneport", "-I", build / "Modules",
+if smoke:
+    sources.remove(Path("Sources/Paneport/App.swift"))
+    sources.append(Path("Tests/PickerSmoke.swift"))
+subprocess.run(["swiftc", *target, "-Onone" if smoke else "-O", "-module-name", "Paneport", "-I", build / "Modules",
                 "-import-objc-header", bridge, "-framework", "ScreenCaptureKit",
                 "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox",
                 "-framework", "ImageIO",
                 *flags, *sources, "-Xlinker", "-filelist", "-Xlinker", filelist,
+                "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                 "-o", output / "MacOS/Paneport", "-lz", "-lc++"], check=True)
+
+# On new SDKs a transitive Swift dependency can require the back-deployed
+# Span runtime. A successful launch on the build Mac cannot check macOS 15.
+executable = output / "MacOS/Paneport"
+loads = subprocess.check_output(["otool", "-L", executable], text=True)
+if "@rpath/libswiftCompatibilitySpan.dylib " in loads:
+    paths = json.loads(subprocess.check_output(["swiftc", "-print-target-info"]))["paths"]
+    runtime = Path(paths["runtimeResourcePath"]).parent / "swift-6.2/macosx"
+    frameworks = output / "Frameworks"
+    frameworks.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "swift-stdlib-tool", "--copy", "--platform", "macosx",
+                    "--scan-executable", executable, "--source-libraries", runtime,
+                    "--destination", frameworks], check=True)
+    subprocess.run(["codesign", "--verify", "--strict",
+                    frameworks / "libswiftCompatibilitySpan.dylib"], check=True)

@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 
 /// Previews are memory-only. Never guess a window using its title, or accept
-/// an ID that the host no longer attributes to the original Chrome process.
+/// an ID that the host no longer attributes to the original process.
 enum Thumbnails {
     static func read(_ endpoint: Endpoint, number: UInt32, pid: Int32, direct:LocalChannel?=nil) -> CGImage? {
         guard endpoint.valid, number > 0, pid > 0 else { return nil }
@@ -40,14 +40,31 @@ enum Thumbnails {
         } catch { return nil }
     }
 
-    private static func decode(_ output:FileHandle) throws -> CGImage? {
+    // Requires the same short-lived paired preview grant as the thumbnail.
+    // No SSH fallback, no input channel, no login and no image written to disk.
+    static func original(_ channel: LocalChannel) -> CGImage? {
+        let timer = DispatchWorkItem { channel.close() }
+        DispatchQueue.global().asyncAfter(deadline: .now()+12, execute: timer)
+        defer { timer.cancel(); channel.close() }
+        return try? decode(channel.read, original: true)
+    }
+
+    private static func decode(_ output:FileHandle, original: Bool = false) throws -> CGImage? {
         var data = Data()
         while let chunk = try output.read(upToCount:65536), !chunk.isEmpty {
             guard data.count + chunk.count <= 32*1024*1024 else { return nil }
             data.append(chunk)
         }
         guard data.starts(with:[137,80,78,71,13,10,26,10]),
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString:Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 20_000_000 / height else { return nil }
+        if original {
+            return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately:true] as CFDictionary)
+        }
         let options: [CFString:Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways:true,
             kCGImageSourceThumbnailMaxPixelSize:800,

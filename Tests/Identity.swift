@@ -1,12 +1,60 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 import Network
 import Security
 
-/// Use a real loopback connection. This test never calls PeerIdentity.load().
+/// Use a real loopback connection and a private, disposable record directory.
 @main struct IdentityTest {
+    static func persistentIdentity() throws -> PeerIdentity {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = try LocalRecords(directory: root)
+        let created = try PeerIdentity.load(from: records)
+        let a = try PeerIdentity.load(from: records)
+        precondition(a.fingerprint == created.fingerprint)
+        let stored = try records.read("device-identity")!
+        if SecureEnclave.isAvailable {
+            precondition(stored.range(of: Data("PRIVATE KEY".utf8)) == nil)
+        }
+        let other = Data([1, 2, 3])
+        let replaced = try records.write(other, name: "device-identity", replace: false)
+        precondition(!replaced)
+        let original = try records.read("device-identity")
+        precondition(original == stored)
+        try records.write(other, name: "device-identity")
+        do {
+            _ = try PeerIdentity.load(from: records)
+            preconditionFailure("A damaged identity must not silently change trust")
+        } catch {}
+        let intact = try records.read("device-identity")
+        precondition(intact == other)
+        let permissions = try FileManager.default.attributesOfItem(atPath: root.path)
+        precondition(permissions[.posixPermissions] as? Int == 0o700)
+        let file = root.appendingPathComponent("device-identity")
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        precondition(attributes[.posixPermissions] as? Int == 0o600)
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
+        do {
+            _ = try records.read("alias")
+            preconditionFailure("Symbolic links must not be opened")
+        } catch {}
+        print("Private identity reload, exclusive create, permissions and corruption checks passed")
+        return a
+    }
+
     static func main() throws {
-        let a = try PeerIdentity.ephemeral(), b = try PeerIdentity.ephemeral()
+        let a: PeerIdentity
+        do {
+            a = try persistentIdentity()
+        } catch let error as NSError where error.domain == NSOSStatusErrorDomain
+                && error.code == errSecInteractionNotAllowed
+                && (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
+            print("SKIP identity reload while locked: Secure Enclave refused access. Testing ephemeral mTLS.")
+            a = try PeerIdentity.ephemeral()
+        }
+        let b = try PeerIdentity.ephemeral()
         precondition(a.fingerprint != b.fingerprint)
         for device in [a, b] {
             precondition(device.fingerprint.utf8.count == 64)

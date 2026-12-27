@@ -16,14 +16,20 @@ if [[ -n "${PANEPORT_ENGINE_DIR:-}" ]]; then
     # Check a trusted prebuilt engine without updating the checkout or cache.
     cmp Vendor/Package.resolved "$root/core/Package.resolved"
     git -C "$root/core" apply --reverse --check "$PWD/Vendor/swift61.patch"
+    git -C "$root/core" apply --reverse --check "$PWD/Vendor/no-keychain.patch"
     exit 0
 fi
 if git -C "$root/core" diff --quiet HEAD; then
     git -C "$root/core" apply "$PWD/Vendor/swift61.patch"
 fi
 git -C "$root/core" apply --reverse --check "$PWD/Vendor/swift61.patch"
+if ! git -C "$root/core" apply --reverse --check "$PWD/Vendor/no-keychain.patch" 2>/dev/null; then
+    git -C "$root/core" apply "$PWD/Vendor/no-keychain.patch"
+fi
+python3 Scripts/state-compat.py "$root/core"
 cp Vendor/Package.resolved "$root/core/"
-swift build --package-path "$root/core" --target rootshellVNC \
+# link.py consumes the native SwiftPM object manifest, including on CLT-only hosts.
+swift build --build-system native --package-path "$root/core" --target rootshellVNC \
     --cache-path "$root/swift-cache" --scratch-path "$root/scratch" \
     --force-resolved-versions --jobs 4 \
     -Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=60000 \

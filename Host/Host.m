@@ -43,9 +43,13 @@ static SCShareableContent *windowList(void) {
     return content;
 }
 
-static BOOL chromeWindow(SCWindow *window) {
-    return window.windowLayer == 0 && window.isOnScreen && !CGRectIsEmpty(window.frame)
+static BOOL visibleChromeWindow(SCWindow *window) {
+    return window.isOnScreen && !CGRectIsEmpty(window.frame)
         && [window.owningApplication.bundleIdentifier isEqualToString:@"com.google.Chrome"];
+}
+
+static BOOL chromeWindow(SCWindow *window) {
+    return window.windowLayer == 0 && visibleChromeWindow(window);
 }
 
 static SCStreamConfiguration *configuration(SCContentFilter *selected) {
@@ -66,25 +70,55 @@ static SCStreamConfiguration *configuration(SCContentFilter *selected) {
 #ifdef PANEPORT_EMBEDDED
 // Called on a worker thread, after HostService checked the authenticated peer's
 // scope. This private socketpair carries raw image bytes, with EOF on error.
-void paneportCapture(int fd, uint32_t number, int32_t pid, int video) {
+void paneportCapture(int fd, uint32_t number, int32_t pid, int mode, const char *expectedBundle) {
     @autoreleasepool {
-        if (!number || pid <= 0 || !CGPreflightScreenCaptureAccess()) return;
+        if (!number || pid <= 0 || mode < 0 || mode > 6 || !CGPreflightScreenCaptureAccess()) return;
+        // Embedded capture modes: Chrome still/video/menu = 0/1/2,
+        // catalog-bound application still/video/menu/IME strip = 3/4/5/6.
+        BOOL popup = mode == 2 || mode == 5 || mode == 6;
         struct timeval timeout = {3, 0};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
         SCContentFilter *filter = nil;
         for (SCWindow *window in windowList().windows) {
-            if (window.windowID == number && window.owningApplication.processID == pid &&
-                chromeWindow(window)) {
-                filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
-                break;
+            if (window.windowID != number || window.owningApplication.processID != pid) continue;
+            // Pin the bundle to the catalog entry as well as the PID and
+            // WindowServer number. Never substitute another running app.
+            NSString *bundle = window.owningApplication.bundleIdentifier;
+            if (!expectedBundle || !bundle.length ||
+                ![bundle isEqualToString:[NSString stringWithUTF8String:expectedBundle]]) return;
+            if (mode == 2) {
+                if (!visibleChromeWindow(window) || window.windowLayer < 0 || window.windowLayer > 200 ||
+                    window.frame.size.width > 1920 || window.frame.size.height > 1080 ||
+                    !CGRectIntersectsRect(window.frame, CGRectMake(0, 0, 1920, 1080))) return;
+            } else if (mode >= 3) {
+                if (popup) {
+                    if (mode == 6) {
+                        if (window.windowLayer != 200 || window.frame.size.height != 28 ||
+                            window.frame.size.width < 64 || window.frame.size.width > 900 ||
+                            !CGRectContainsRect(CGRectMake(0, 0, 1920, 1080), window.frame)) return;
+                    } else if (window.windowLayer < 101 || window.windowLayer > 104) return;
+                    if (window.frame.size.width > 1920 || window.frame.size.height > 1080 ||
+                        !CGRectIntersectsRect(window.frame, CGRectMake(0, 0, 1920, 1080))) return;
+                } else if (window.windowLayer != 0) return;
+                if (!window.isOnScreen || CGRectIsEmpty(window.frame) ||
+                    [bundle isEqualToString:@"com.google.Chrome"]) return;
+            } else if (!chromeWindow(window)) {
+                return;
             }
+            // Never substitute the display or another window if a menu vanished.
+            filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+            break;
         }
         if (!filter) return;
         SCStreamConfiguration *config = configuration(filter);
         if (!config) return;
-        if (video) {
+        if (mode == 1 || mode == 4) {
             sendVideo(fd, filter, config);
         } else {
+            if (popup) {
+                config.shouldBeOpaque = NO;
+                config.pixelFormat = kCVPixelFormatType_32BGRA;
+            }
             NSData *png = snapshot(filter, config);
             if (png.length) writeAll(fd, png.bytes, png.length);
         }

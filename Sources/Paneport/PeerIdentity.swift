@@ -9,41 +9,37 @@ final class PeerIdentity: @unchecked Sendable {
     private let identity: sec_identity_t
     let fingerprint: String
     private static let verification = DispatchQueue(label: "io.paneport.app.tls")
-    private enum Failure: Error { case generation, invalidIdentity, keychain(OSStatus) }
-    private static let secretLength = 32
+    private enum Failure: Error { case generation, invalidIdentity, memoryImport(OSStatus) }
 
-    /// Use the local login keychain. A denied read or broken record must never
-    /// silently replace a previously paired identity. Call off the main thread.
     static func load() throws -> PeerIdentity {
-        let record: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "io.paneport.app.device-identity",
-            kSecAttrAccount as String: "v1",
-            kSecAttrSynchronizable as String: false
-        ]
-        var query = record
-        query[kSecReturnData as String] = true
-        func read() throws -> PeerIdentity? {
-            var result: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &result)
-            if status == errSecItemNotFound { return nil }
-            guard status == errSecSuccess else { throw Failure.keychain(status) }
-            guard let data = result as? Data else { throw Failure.invalidIdentity }
-            return try PeerIdentity(archive: data)
+        try load(from: LocalRecords())
+    }
+
+    /// An existing invalid or inaccessible identity must never be replaced.
+    /// VMs without a Secure Enclave use a 0600 device key. Screen login
+    /// passwords have no such fallback. Existing 0.3 pairings must re-pair.
+    static func load(from records: LocalRecords) throws -> PeerIdentity {
+        let name = "device-identity"
+        func existing() throws -> PeerIdentity? {
+            guard let bytes = try records.read(name) else { return nil }
+            var pem = SecureEnclave.isAvailable ? try records.unseal(bytes, name: name) : bytes
+            defer { pem.resetBytes(in: 0..<pem.count) }
+            return try PeerIdentity(pem: pem)
         }
-        if let saved = try read() { return saved }
-        let archive = try makeArchive()
-        let device = try PeerIdentity(archive: archive)
-        var item = record
-        item[kSecValueData as String] = archive
-        let status = SecItemAdd(item as CFDictionary, nil)
-        if status == errSecDuplicateItem, let saved = try read() { return saved }
-        guard status == errSecSuccess else { throw Failure.keychain(status) }
-        return device
+        if let saved = try existing() { return saved }
+        var pem = try makePEM()
+        defer { pem.resetBytes(in: 0..<pem.count) }
+        let device = try PeerIdentity(pem: pem)
+        let bytes = SecureEnclave.isAvailable ? try records.seal(pem, name: name) : pem
+        if try records.write(bytes, name: name, replace: false) { return device }
+        guard let winner = try existing() else { throw Failure.invalidIdentity }
+        return winner
     }
 
     static func ephemeral() throws -> PeerIdentity {
-        try PeerIdentity(archive: makeArchive())
+        var pem = try makePEM()
+        defer { pem.resetBytes(in: 0..<pem.count) }
+        return try PeerIdentity(pem: pem)
     }
 
     private static func openssl(_ arguments: [String], input: Data, password: String? = nil) throws -> Data {
@@ -73,9 +69,7 @@ final class PeerIdentity: @unchecked Sendable {
         return output
     }
 
-    private static func makeArchive() throws -> Data {
-        // Both OpenSSL invocations use anonymous pipes only. The login keychain
-        // protects the complete record, including the PKCS#12 passphrase.
+    private static func makePEM() throws -> Data {
         let config = """
         [req]
         distinguished_name = subject
@@ -87,25 +81,24 @@ final class PeerIdentity: @unchecked Sendable {
         extendedKeyUsage = serverAuth,clientAuth
 
         """
-        var pem = try openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        return try openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-sha256", "-days", "3650", "-subj", "/CN=Paneport", "-config", "/dev/stdin",
             "-keyout", "/dev/stdout"], input: Data(config.utf8))
-        defer { pem.resetBytes(in: 0..<pem.count) }
-        let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let archive = try openssl(["pkcs12", "-export", "-passout", "fd:2"],
-                                  input: pem, password: secret.base64EncodedString())
-        return secret + archive
     }
 
-    private init(archive: Data) throws {
-        guard archive.count > Self.secretLength else { throw Failure.invalidIdentity }
+    private init(pem: Data) throws {
+        // PKCS#12 is an in-memory bridge to sec_identity_t. Its temporary
+        // passphrase is passed through a pipe and never persisted.
+        let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+        let archive = try Self.openssl(["pkcs12", "-export", "-passout", "fd:2"],
+                                       input: pem, password: secret)
         let options: [String: Any] = [
             kSecImportToMemoryOnly as String: true,
-            kSecImportExportPassphrase as String: archive.prefix(Self.secretLength).base64EncodedString()
+            kSecImportExportPassphrase as String: secret
         ]
         var items: CFArray?
-        let status = SecPKCS12Import(archive.dropFirst(Self.secretLength) as CFData, options as CFDictionary, &items)
-        guard status == errSecSuccess else { throw Failure.keychain(status) }
+        let status = SecPKCS12Import(archive as CFData, options as CFDictionary, &items)
+        guard status == errSecSuccess else { throw Failure.memoryImport(status) }
         guard let records = items as? [[String: Any]], records.count == 1,
               let value = records[0][kSecImportItemIdentity as String],
               CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID() else { throw Failure.invalidIdentity }
@@ -131,14 +124,13 @@ final class PeerIdentity: @unchecked Sendable {
         sec_protocol_options_set_tls_resumption_enabled(options, false)
         sec_protocol_options_set_peer_authentication_required(options, true)
         sec_protocol_options_set_local_identity(options, identity)
-        sec_protocol_options_set_verify_block(options, { _, reference, complete in
+        sec_protocol_options_set_verify_block(options, { metadata, reference, complete in
             // Restrict this handshake to a single self-issued leaf. The local
             // anchor applies only to this connection, never to system trust.
             let trust = sec_trust_copy_ref(reference).takeRetainedValue()
-            guard SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+            guard let leaf = Self.onlyCertificate(metadata),
+                  SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
                   SecTrustSetPolicies(trust, SecPolicyCreateBasicX509()) == errSecSuccess,
-                  let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-                  chain.count == 1, let leaf = chain.first,
                   let subject = SecCertificateCopyNormalizedSubjectSequence(leaf),
                   let issuer = SecCertificateCopyNormalizedIssuerSequence(leaf),
                   CFEqual(subject, issuer),
@@ -159,6 +151,16 @@ final class PeerIdentity: @unchecked Sendable {
         return NWParameters(tls: tls, tcp: tcp)
     }
 
+    /// Get the exact certificate supplied by TLS, before trust evaluation can
+    /// attempt to complete a chain from any system or user trust store.
+    private static func onlyCertificate(_ metadata: sec_protocol_metadata_t) -> SecCertificate? {
+        var certificates: [SecCertificate] = []
+        guard sec_protocol_metadata_access_peer_certificate_chain(metadata, { cert in
+            certificates.append(sec_certificate_copy_ref(cert).takeRetainedValue())
+        }), certificates.count == 1 else { return nil }
+        return certificates.first
+    }
+
     /// Only a ready TLS session can yield a pairing code. Display the code
     /// locally on both machines and never send it over the pairing channel.
     static func peer(_ connection: NWConnection) -> (fingerprint: String, code: String)? {
@@ -167,10 +169,7 @@ final class PeerIdentity: @unchecked Sendable {
         else { return nil }
         let metadata = tls.securityProtocolMetadata
         guard sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata) == .TLSv13 else { return nil }
-        var certificates: [SecCertificate] = []
-        guard sec_protocol_metadata_access_peer_certificate_chain(metadata, { cert in
-            certificates.append(sec_certificate_copy_ref(cert).takeRetainedValue())
-        }), certificates.count == 1, let certificate = certificates.first else { return nil }
+        guard let certificate = onlyCertificate(metadata) else { return nil }
         let label = "EXPORTER-Paneport-pairing-v1"
         guard let secret = label.withCString({
             sec_protocol_metadata_create_secret(metadata, label.utf8.count, $0, 8)

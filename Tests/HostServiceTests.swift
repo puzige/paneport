@@ -1,10 +1,11 @@
 import Foundation
 
-// Stand in for the C capture core. A synthetic stream ends only on revoke/close.
-func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32) {
+// Keep both streams and popup snapshots in flight to exercise revocation.
+func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ mode: Int32, _ bundle: UnsafePointer<CChar>) {
+    precondition(String(cString: bundle) == (mode < 3 ? "com.google.Chrome" : "com.apple.TextEdit"))
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-    try? file.write(contentsOf: Data([UInt8(number), UInt8(pid), UInt8(video)]))
-    if video != 0 {
+    try? file.write(contentsOf: Data([UInt8(number), UInt8(pid), UInt8(mode)]))
+    if mode != 0 {
         var request = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         _ = poll(&request, 1, 5000)
     }
@@ -19,10 +20,10 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32
         }.value
     }
 
-    static func send(_ command: String, to channel: LocalChannel) async throws {
+    @discardableResult static func send(_ command: String, to channel: LocalChannel) async throws -> ChromeReply {
         try channel.write!.write(contentsOf: Data((command + "\n").utf8))
         let data = try await next(channel)
-        _ = try JSONDecoder().decode(ChromeReply.self, from: data)
+        return try JSONDecoder().decode(ChromeReply.self, from: data)
     }
 
     @MainActor static func main() async throws {
@@ -39,7 +40,7 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32
         }
         let target = HostWindow(number: 101, pid: 17)
         let item = Item(id:"1", title:"", width:800, height:600, number:101, pid:17)
-        try scope.receive(scope.request(Data(list.utf8)),
+        try scope.receive(scope.command(list),
                           reply: ChromeReply(states:nil, items:[item], error:nil), now:100)
         precondition(scope.permits(target, video:false, now:189))
         precondition(!scope.permits(target, video:false, now:190))
@@ -48,7 +49,44 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32
                     #"{"op":"select","ids":["1"],"width":true,"height":600}"#] {
             precondition((try? scope.request(Data(bad.utf8))) == nil)
         }
-        let service = HostService()
+        let popup = HostWindow(number:121, pid:17)
+        let panel = RemotePopup(number:121, box:RemoteBox(x:397, y:73, width:270, height:100), layer:0)
+        func report(_ panels: [RemotePopup]?, active: Bool? = true, select: Bool = false) throws {
+            let cmd = select ? #"{"op":"select","ids":["1"],"width":1920,"height":944}"# : #"{"op":"poll"}"#
+            let state = RemoteWindow(id:"1", box:RemoteBox(x:0,y:38,width:1920,height:944),
+                                     clear:false, focus:false, active:active, keyboard:active, popups:panels,
+                                     blocked:[], number:101, pid:17)
+            try scope.receive(scope.command(cmd),
+                              reply: ChromeReply(states:[state],items:nil,error:nil), now:200)
+        }
+        try report([panel], select:true)
+        precondition(scope.permits(popup, video:false, now:200.2))
+        precondition(!scope.permits(popup, video:false, now:200.6))
+        precondition(!scope.permits(popup, video:true, now:200.1))
+        precondition(!scope.permits(HostWindow(number:121,pid:18), video:false, now:200.1))
+        for active in [nil, false] as [Bool?] {
+            try report([panel], active:active)
+            precondition(!scope.permits(popup, video:false, now:200.1))
+        }
+        for invalid in [[panel, panel], [RemotePopup(number:121, box:panel.box, layer:201)],
+                        [RemotePopup(number:121, box:RemoteBox(x:1920,y:20,width:20,height:20),layer:0)],
+                        [RemotePopup(number:121, box:RemoteBox(x:0,y:0,width:20,height:20),layer:0)],
+                        [panel, RemotePopup(number:101, box:panel.box, layer:0)]] {
+            try report(invalid)
+            precondition(!scope.permits(popup, video:false, now:200.1))
+            precondition(scope.permits(target, video:true, now:200.1))
+        }
+        let flyout = RemotePopup(number:122, box:RemoteBox(x:1860,y:970,width:60,height:60), layer:101)
+        let submenu = RemotePopup(number:123, box:RemoteBox(x:1820,y:1000,width:60,height:40), layer:102)
+        try report([submenu, flyout, panel])
+        precondition(scope.permits(HostWindow(number:123,pid:17), video:false, now:200.1))
+        scope.disconnected()
+        precondition(!scope.permits(popup, video:false, now:200.1))
+        try nativeScope()
+        try await nativePeer()
+        try inputScope()
+        try await inputService()
+        let service = HostService(makeController: { NativeWindows(discovery: { [] }) })
         func open(_ kind: String, _ number: UInt32, _ pid: Int32 = 17, _ peer: String = "A") throws -> LocalChannel {
             try service.open(peer:peer, kind:kind, number:number, pid:pid)
         }
@@ -65,6 +103,15 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32
         let channel = try open("control",0,0)
         try await send(list, to:channel)
         try await send(select, to:channel)
+        precondition((try? open("stream",121)) == nil)
+        precondition((try? open("frame",121,18)) == nil)
+        precondition((try? open("frame",121,17,"B")) == nil)
+        let overlay = try open("frame",121)
+        let overlayBytes = try await next(overlay)
+        precondition(overlayBytes == Data([121,17,2]))
+        try await send(#"{"op":"poll"}"#, to:channel)
+        let ended = try await next(overlay)
+        precondition(ended.isEmpty && (try? open("frame",121)) == nil)
         let video = try open("stream",102)
         let bytes = try await next(video)
         precondition(bytes == Data([102,17,1]))
@@ -86,6 +133,190 @@ func paneportCapture(_ fd: Int32, _ number: UInt32, _ pid: Int32, _ video: Int32
         service.stop()
         let stopped = try await next(last)
         precondition(stopped.isEmpty && (try? open("frame",101)) == nil)
-        print("Paired host scope, preview expiry, controller isolation, drop and revoke passed")
+        print("Paired host scope, popup isolation and expiry, controller isolation, drop and revoke passed")
+    }
+}
+
+extension HostTests {
+    static func nativeScope() throws {
+        // Only this command-line test process sees these registration defaults.
+        // Never enumerate applications, ask for TCC or invoke a real controller.
+        let defaults = UserDefaults.standard
+        // Stale settings from an earlier Preview cannot suppress discovery.
+        defaults.register(defaults: ["shareOtherApps":false, "sharedBundleIDs":[] as [String], "shareChrome":false])
+        for id in ["com.apple.systempreferences", "com.apple.Passwords", "com.apple.keychainaccess",
+                   "io.paneport.preview", "io.paneport.app", "com.google.Chrome", "com.agilebits.onepassword",
+                   "com.apple.SecurityAgent", "invalid\\0suffix", "invalid\0suffix", "invalid/id", "", "with spaces"] {
+            precondition(!NativeWindows.supports(id))
+        }
+        for id in ["com.apple.finder", "com.apple.Terminal", "com.apple.TextEdit", "com.apple.Safari",
+                   "com.apple.calculator", "com.microsoft.VSCode", "org.unknown.newapp"] {
+            precondition(NativeWindows.supports(id))
+        }
+        func surfaceRow(_ pid: Int32, _ layer: Int = 0) -> NativeWindows.Surface {
+            .init(pid:pid, number:55, layer:layer, frame:CGRect(x:0,y:0,width:600,height:400))
+        }
+        let rowsBefore = [surfaceRow(44),surfaceRow(45,101),surfaceRow(44),surfaceRow(0),surfaceRow(getpid())]
+        precondition(NativeWindows.candidateProcesses(rowsBefore) == [44])
+        precondition(NativeWindows.candidateProcesses([surfaceRow(51)] + rowsBefore) == [51,44])
+        let list = #"{"op":"list"}"#
+        let target = HostWindow(number: 201, pid: 77)
+        let item = Item(id:"w77-201", title:"", width:800, height:600, number:201, pid:77,
+                        bundleID:"com.apple.TextEdit", appName:"Test")
+        let browser = Item(id:"1", title:"", width:800, height:600, number:101, pid:17)
+        let catalog = ChromeReply(states:nil,items:[browser,item],error:nil)
+        var scope = HostScope()
+        let listing = try scope.command(list, enabled:true)
+        var discoveries = 0
+        let controller = NativeWindows(discovery: { discoveries += 1; return [] })
+        let response = try controller.process(listing) { _ in
+            Data(#"{"items":[{"id":"1","title":"","width":800,"height":600,"number":101,"pid":17}]}"#.utf8)
+        }
+        let result = try JSONDecoder().decode(ChromeReply.self, from: response)
+        precondition(discoveries == 1 && result.items == [browser])
+        let deniedApp = Item(id:"w77-201",title:"",width:800,height:600,number:201,pid:77,
+                             bundleID:"com.apple.Passwords",appName:"Excluded")
+        precondition((try? scope.receive(listing,reply:ChromeReply(states:nil,items:[deniedApp],error:nil))) == nil)
+        let safari = Item(id:"w77-201",title:"",width:800,height:600,number:201,pid:77,
+                          bundleID:"com.apple.Safari",appName:"Safari")
+        try scope.receive(listing,reply:ChromeReply(states:nil,items:[safari],error:nil),now:0)
+        precondition(scope.permits(target,video:false,now:1) && scope.nativeBundle(target) == "com.apple.Safari")
+        try scope.receive(listing, reply:catalog, now:0)
+        precondition(scope.permits(target,video:false,now:1) && !scope.permits(target,video:true,now:1))
+        precondition(!scope.permits(target,video:false,now:90))
+        let direct = #"{"op":"select","ids":["w77-201","1"],"width":900,"height":600,"directInput":true}"#
+        precondition((try? scope.request(Data(direct.utf8), directInputEnabled:true)) == nil)
+        let select = try scope.command(#"{"op":"select","ids":["w77-201","1"],"width":900,"height":600}"#)
+        let box = RemoteBox(x:10,y:50,width:800,height:600)
+        func state(_ id: String, _ number: UInt32, _ pid: Int32) -> RemoteWindow {
+            RemoteWindow(id:id,box:box,clear:true,focus:false,active:false,keyboard:false,
+                         popups:[],blocked:[],number:number,pid:pid)
+        }
+        let chrome = state("1",101,17)
+        let native = state("w77-201",201,77)
+        // The relay clears the old grants before receiving the controller response.
+        scope = HostScope()
+        let spoof = ChromeReply(states:[state("w77-201",202,77), chrome],items:nil,error:nil)
+        precondition((try? scope.receive(select,reply:spoof)) == nil)
+        try scope.receive(select,reply:ChromeReply(states:[native,chrome],items:nil,error:nil))
+        precondition(scope.permits(target,video:true) && scope.nativeBundle(target) == "com.apple.TextEdit")
+        let poll = try scope.command(#"{"op":"poll"}"#)
+        let menu = RemotePopup(number:250,box:RemoteBox(x:30,y:50,width:90,height:50),layer:101)
+        let menuState = RemoteWindow(id:native.id,box:box,clear:false,focus:false,active:true,
+                                     keyboard:true,popups:[menu],blocked:[],number:201,pid:77)
+        let panel = HostWindow(number:250,pid:77)
+        try scope.receive(poll,reply:ChromeReply(states:[menuState,chrome],items:nil,error:nil),now:100)
+        precondition(scope.permits(panel,video:false,now:100.2) && !scope.permits(panel,video:true,now:100.2))
+        precondition(scope.popups[panel]?.parent == target && !scope.permits(panel,video:false,now:100.7))
+        var changed = scope
+        precondition((try? changed.receive(poll,reply:ChromeReply(states:[state("w77-201",201,78),chrome],items:nil,error:nil))) == nil)
+        precondition(!changed.permits(target,video:true))
+        scope.disconnected()
+        precondition(!scope.permits(target,video:true))
+
+        let surface = NativeWindows.Surface(pid:77,number:201,layer:0,frame:box.rect)
+        let duplicate = NativeWindows.Surface(pid:77,number:202,layer:0,frame:box.rect)
+        precondition(NativeWindows.unique([surface, duplicate],pid:77,frame:box.rect) == nil)
+        let obstacle = NativeWindows.Surface(pid:98,number:501,layer:3,
+                                             frame:CGRect(x:5.5,y:48,width:54,height:99))
+        let marker = CGRect(x:18,y:54,width:52,height:20)
+        func child(_ r: CGRect, layer: Int = 0, number: UInt32 = 260) -> NativeWindows.Surface {
+            NativeWindows.Surface(pid:77,number:number,layer:layer,frame:r)
+        }
+        func permitsTyping(_ other: [NativeWindows.Surface], owns: Bool = true) -> Bool {
+            NativeWindows.keyboardClear(other+[surface],target:surface,menus:[]) { owns }
+        }
+        precondition(permitsTyping([child(marker)]))
+        precondition(!permitsTyping([child(marker)],owns:false))
+        precondition(!permitsTyping([child(marker,layer:101)]))
+        precondition(!permitsTyping([child(marker.offsetBy(dx:1,dy:0))]))
+        precondition(!permitsTyping([child(marker.insetBy(dx:0,dy:1))]))
+        precondition(!permitsTyping([child(marker),child(marker,number:261)]))
+        precondition(!permitsTyping([child(marker),child(box.rect,layer:1,number:261)]))
+        let field = CGRect(x:34,y:312,width:560,height:32)
+        let strip = CGRect(x:26,y:345,width:397,height:28)
+        let ime = child(strip,layer:200)
+        func candidate(_ extra: [NativeWindows.Surface], field fieldBox: CGRect) -> UInt32? {
+            NativeWindows.candidateStrip(extra+[surface],target:surface,field:fieldBox)?.number
+        }
+        precondition(candidate([ime],field:field) == 260)
+        precondition(!permitsTyping([child(marker),ime]))
+        precondition(candidate([ime,ime],field:field) == nil)
+        precondition(candidate([ime],field:field.offsetBy(dx:0,dy:80)) == nil)
+        precondition(candidate([child(strip,layer:101)],field:field) == nil)
+        precondition(candidate([child(strip.offsetBy(dx:0,dy:20),layer:200)],field:field) == nil)
+        precondition(candidate([child(strip.insetBy(dx:0,dy:-3),layer:200)],field:field) == nil)
+        precondition(candidate([.init(pid:88,number:260,layer:200,frame:strip)],field:field) == nil)
+        let titleBlock = try NativeWindows.obstruction([child(marker),surface],target:surface)
+        precondition(titleBlock == [marker])
+        let covered = try NativeWindows.obstruction([obstacle,surface],target:surface)
+        precondition(covered == [CGRect(x:10,y:50,width:50,height:97)])
+        let behind = try NativeWindows.obstruction([surface,obstacle],target:surface)
+        precondition(behind.isEmpty)
+        let left = CGRect(x:10,y:50,width:400,height:600)
+        let right = CGRect(x:410,y:50,width:400,height:600)
+        precondition(NativeWindows.visible(box.rect,blocked:[left]))
+        precondition(!NativeWindows.visible(box.rect,blocked:[left,right]))
+        let eligible = NativeWindows.Surface(pid:77,number:250,layer:101,frame:menu.box.rect)
+        let foreign = NativeWindows.Surface(pid:78,number:251,layer:101,frame:menu.box.rect)
+        let ambiguous = NativeWindows.Surface(pid:77,number:252,layer:102,frame:menu.box.rect)
+        let rows = [foreign,eligible,surface]
+        precondition(NativeWindows.menus(rows,target:surface,verified:[]).isEmpty)
+        let matched = NativeWindows.menus(rows,target:surface,verified:[menu.box.rect])
+        precondition(matched.map(\.number) == [250])
+        precondition(NativeWindows.menus([ambiguous]+rows,target:surface,verified:[menu.box.rect]).isEmpty)
+        let occluded = try NativeWindows.obstruction(rows,target:surface,menus:matched)
+        precondition(occluded == [menu.box.rect])
+        let missing = try? NativeWindows.obstruction([duplicate],target:surface)
+        precondition(missing == nil)
+        print("Automatic application discovery, legacy preferences, mixed selection grants, stale bindings and point occlusion passed")
+    }
+}
+
+
+// No AX/CG access. Only the controller is synthetic; use the full Peer.route,
+// select reset, media grants, disconnect, re-list and revocation path.
+private final class SyntheticNativeController: WindowController {
+    func release() {}
+    func process(_ command: HostScope.Command, chrome: (Data) throws -> Data) throws -> Data {
+        if command.op == "list" {
+            return Data(#"{"items":[{"id":"w77-201","bundleID":"com.apple.TextEdit","appName":"Test","title":"","width":800,"height":600,"pid":77,"number":201}]}"#.utf8)
+        }
+        return Data(#"{"states":[{"id":"w77-201","box":{"x":10,"y":50,"width":800,"height":600},"number":201,"pid":77,"clear":true,"focus":true,"active":true,"popups":[],"blocked":[]}]}"#.utf8)
+    }
+}
+
+extension HostTests {
+    @MainActor static func nativePeer() async throws {
+        let service = HostService(makeController: { SyntheticNativeController() })
+        defer { service.stop() }
+        let list = #"{"op":"list"}"#
+        let select = #"{"op":"select","ids":["w77-201"],"width":900,"height":600}"#
+        func open(_ kind: String, peer: String = "N") throws -> LocalChannel {
+            try service.open(peer:peer,kind:kind,number:kind == "control" ? 0 : 201,pid:kind == "control" ? 0 : 77)
+        }
+        let initial = try open("control")
+        try await send(list, to:initial)
+        initial.close()
+        precondition((try? open("stream")) == nil)
+        let preview = try open("frame")
+        let png = try await next(preview)
+        precondition(png == Data([201,77,3]))
+        preview.close()
+        precondition((try? open("frame", peer:"Z")) == nil)
+        let control = try open("control")
+        try await send(list, to:control)
+        try await send(select, to:control)
+        let stream = try open("stream")
+        let bytes = try await next(stream)
+        precondition(bytes == Data([201,77,4]))
+        try await send(list, to:control)
+        let closed = try await next(stream)
+        precondition(closed.isEmpty && (try? open("stream")) == nil)
+        service.revoke(peer:"N")
+        precondition((try? open("frame")) == nil)
+        let denied = try await next(control)
+        precondition(denied.isEmpty && (try? open("stream")) == nil)
+        print("Native control-pipe grants survive selection, expire on relist and reject revoked peers")
     }
 }

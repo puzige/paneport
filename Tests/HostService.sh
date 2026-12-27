@@ -6,9 +6,9 @@ mkdir -p .build
 stage=$(mktemp -d .build/host-test.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 cp Tests/HostService.js "$stage/Chrome.js"
-swiftc -parse-as-library Sources/Paneport/{Catalog,PeerIdentity,PeerLink,HostService}.swift \
-    Tests/HostServiceTests.swift -o "$stage/check"
+host=(Sources/Paneport/{Catalog,RemoteKeys,HostInputRequest,LocalRecords,PeerIdentity,PeerLink,NativeWindows,HostService}.swift)
+swiftc -parse-as-library "${host[@]}" Sources/Paneport/DirectInput.swift Tests/{HostServiceTests,HostServiceInput}.swift -o "$stage/check"
 "$stage/check"
-swiftc -parse-as-library Sources/Paneport/{Catalog,PeerIdentity,PeerLink,HostService,Endpoint,DeviceCenter,Chrome,Thumbnails}.swift \
+swiftc -parse-as-library "${host[@]}" Sources/Paneport/{Endpoint,DeviceCenter,Chrome,Thumbnails,PopupImage}.swift \
     Tests/PairedChrome.swift -o "$stage/integration"
 "$stage/integration"

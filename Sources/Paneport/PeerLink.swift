@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-/// A local endpoint, either a Chrome controller, capture reader, or the
+/// A local endpoint, either a window controller, capture reader, or the
 /// client side of a socketpair. Closing from either direction cancels the link.
 final class LocalChannel: @unchecked Sendable {
     let read: FileHandle
@@ -61,8 +61,8 @@ enum PeerFailure: LocalizedError {
         case .busy: return "对方正在使用 Paneport，请稍后再试。"
         case .declined: return "配对已取消或被拒绝。"
         case .timeout: return "连接超时。请检查两台 Mac 的网络后重试。"
-        case .identity: return "无法载入本机设备身份。请检查登录钥匙串后重试。"
-        case .permission: return "请在对方 Mac 上允许 Paneport 录屏，并检查 Chrome 的自动化权限。"
+        case .identity: return "无法载入本机设备身份。请确认本机已解锁且可访问 Paneport 的本地数据目录。"
+        case .permission: return "请在对方 Mac 上确认共享已开启，并检查 Paneport 的录屏和辅助功能权限。"
         case .screenAccount: return "无法获取远端账户。请更新对方的 Paneport，或手动填写地址和账户连接屏幕。"
         case .malformed: return "无法识别对方的响应。请确认两台 Mac 使用同一版本的 Paneport。"
         }

@@ -4,8 +4,8 @@ import SwiftUI
 struct Setup: View {
     @ObservedObject var model: Workspace
     let editing: Bool
-    @State private var host = ""
-    @State private var user = ""
+    @PaneportViewState private var host = ""
+    @PaneportViewState private var user = ""
     @FocusState private var enteringHost: Bool
     private var target: Endpoint { Endpoint(host: host, user: user) }
 
@@ -49,7 +49,8 @@ struct Setup: View {
 
 struct SignIn: View {
     @ObservedObject var model: Workspace
-    @State private var secret = ""
+    @PaneportViewState private var secret = ""
+    @PaneportViewState private var remember = false
     @FocusState private var focus: Bool
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
@@ -62,6 +63,14 @@ struct SignIn: View {
             }
             SecureField("远端登录密码",text:$secret)
                 .textFieldStyle(.roundedBorder).controlSize(.large).focused($focus)
+            if model.canRememberLogin {
+                Toggle("在这台 Mac 上记住密码", isOn: $remember)
+                    .help("登录成功后加密保存在本机。可在“我的设备”中更改或忘记密码。")
+            }
+            if !model.loginHint.isEmpty {
+                Text(model.loginHint).font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text(model.desktopLogin
                  ? "请先断开其他高性能共享。登录后，远端 Mac 的实体显示器可能变黑。"
                  : "连接时会临时调整所选窗口的位置和大小。请先断开其他高性能屏幕共享。")
@@ -72,19 +81,19 @@ struct SignIn: View {
                 Button("连接并打开") {
                     let value=secret
                     secret=""
-                    model.signIn(value)
+                    model.signIn(value, remember: remember)
                 }.keyboardShortcut(.defaultAction).buttonStyle(PrimaryAction()).disabled(secret.isEmpty)
             }
         }.padding(25).frame(width:405)
-        .onAppear { focus=true }
+        .onAppear { remember = model.rememberByDefault; focus = true }
         .onDisappear { secret="" }
     }
 }
 
 struct Preferences: View {
     @ObservedObject var model: Workspace
-    @State private var removing: Endpoint?
-    @State private var advanced = false
+    @PaneportViewState private var removing: Endpoint?
+    @PaneportViewState private var advanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
@@ -147,7 +156,7 @@ struct Preferences: View {
             Button("移除", role: .destructive) { model.forget(item) }
         } message: { item in
             Text(item == model.device && model.connected
-                 ? "将断开当前连接，保留远端 Chrome 窗口。"
+                 ? "将断开当前连接，保留远端应用窗口。"
                  : "将从最近使用的 SSH 地址中移除“\(item.id)”。")
         }
     }

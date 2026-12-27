@@ -44,6 +44,24 @@ import AppKit
         precondition(selection.selectAll(["two","one"]) && selection.ids == ["two","one"])
         let list = try JSONDecoder().decode(ChromeReply.self,from:Data(#"{"items":[{"id":"7","title":"Tab","width":840,"height":720}]}"#.utf8))
         precondition(list.items?.first?.number == nil && list.items?.first?.id == "7")
+        guard let chrome = list.items?.first else { fatalError() }
+        precondition(chrome.isChrome && chrome.applicationName == "Google Chrome")
+        let edit = Item(id: "w28-300", title: "Notes", width: 720, height: 480, number: 300, pid: 28,
+                        bundleID: "com.apple.TextEdit", appName: "TextEdit")
+        let second = Item(id: "w28-301", title: "Notes", width: 720, height: 480, number: 301, pid: 28,
+                          bundleID: "com.apple.TextEdit", appName: "TextEdit")
+        let replacement = Item(id: edit.id, title: "Notes", width: 720, height: 480, number: 300, pid: 31,
+                               bundleID: "com.apple.TextEdit", appName: "TextEdit")
+        let catalog = [edit, chrome, second]
+        let groups = ApplicationGroup.groups(catalog)
+        precondition(groups.count == 2 && groups.first(where: { $0.id == edit.applicationID })?.ids == [edit.id, second.id])
+        precondition(ApplicationGroup.unchanged([edit, second], in: catalog.reversed(), wholeApps: true))
+        precondition(!ApplicationGroup.unchanged([edit], in: catalog, wholeApps: true))
+        precondition(ApplicationGroup.unchanged([edit], in: catalog, wholeApps: false))
+        precondition(!ApplicationGroup.unchanged([edit], in: [replacement], wholeApps: false))
+        precondition(!ApplicationGroup.unchanged([edit], in: [edit, edit], wholeApps: false))
+        precondition(ApplicationGroup.unchanged([chrome], in: catalog, wholeApps: true))
+        print("Application grouping, snapshot revalidation and replaced-window rejection passed")
         precondition(RemoteBox(x:0,y:30,width:1440,height:880).valid)
         precondition(!RemoteBox(x:-20,y:30,width:1440,height:880).valid)
         precondition(RemoteBox(x:-128,y:30,width:2048,height:840).valid)

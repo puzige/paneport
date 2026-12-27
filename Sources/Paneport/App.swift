@@ -23,7 +23,7 @@ import SwiftUI
             ?? NSImage(systemSymbolName:"rectangle.on.rectangle",accessibilityDescription:"Paneport")
         image?.isTemplate = true
         status.button?.image = image
-        status.button?.toolTip = "Paneport"
+        status.button?.toolTip = "Paneport Preview"
         let menu = NSMenu()
         menu.delegate = self
         status.menu = menu
@@ -50,7 +50,7 @@ import SwiftUI
 
         panel = NSWindow(contentRect:NSRect(x:0,y:0,width:820,height:535),
             styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        panel.title="Paneport"
+        panel.title="Paneport Preview · 0.4.0"
         panel.acceptsMouseMovedEvents=true
         panel.collectionBehavior.insert(.fullScreenPrimary)
         panel.titlebarAppearsTransparent=true
@@ -71,7 +71,7 @@ import SwiftUI
         model.changed = { [weak self] in
             guard let self else { return }
             self.updatePanelSize()
-            self.statusItem.button?.toolTip = self.model.connected ? "Paneport · 已连接" : "Paneport"
+            self.statusItem.button?.toolTip = self.model.connected ? "Paneport Preview · 已连接" : "Paneport Preview"
         }
         let center=DeviceCenter.shared
         center.presentRequest = { [weak self] in
@@ -80,6 +80,7 @@ import SwiftUI
             return true
         }
         center.onRemoval = { [weak self] id in
+            self?.model.forgetLogin(id)
             guard let self,self.model.device?.peerID == id else { return }
             self.model.disconnect()
             self.model.device=nil
@@ -87,7 +88,10 @@ import SwiftUI
         show()
         // Launch Services can activate before the panel is created. Start once
         // the window is ready even if no further activation event arrives.
-        DispatchQueue.main.async { center.discover() }
+        DispatchQueue.main.async {
+            center.discover()
+            center.restoreSharingIfNeeded()
+        }
     }
 
     private func updatePanelSize() {
@@ -174,7 +178,7 @@ import SwiftUI
             menu.addItem(.separator())
         }
         for item in model.active {
-            let label=item.title.isEmpty ? "Chrome" : String(item.title.prefix(42))
+            let label=item.title.isEmpty ? item.applicationName : String(item.title.prefix(42))
             let row=add(label,#selector(reveal(_:)))
             row.representedObject=item.id
             row.image=NSImage(systemSymbolName:"macwindow",accessibilityDescription:nil)
@@ -182,7 +186,7 @@ import SwiftUI
             close.representedObject=item.id
             close.indentationLevel=1
         }
-        if !model.active.isEmpty || model.stage == .desktop {
+        if (!model.active.isEmpty && !model.directInput) || model.stage == .desktop {
             menu.addItem(.separator())
             _=add("切换远端输入法",#selector(switchInput))
         }
